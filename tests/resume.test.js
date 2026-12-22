@@ -126,11 +126,12 @@ test('Search with no response retries at most twice, observes stop, and excludes
   assert(pauses.includes(450)&&pauses.includes(1600));
   api.send=async()=>{calls++;return {status:0,failure:'PRIVATE'};};
   await assert.rejects(api.call('search?text=PRIVATE'),e=>e.status===0);
-  assert.equal(calls,6);
-  assert.deepEqual(api.diag.report().requests.search.noResponse,{fetch:2,other:3});
+  assert.equal(calls,5); // Repeated failures shorten the retry budget.
+  assert(api.networkGap>165);
+  assert.deepEqual(api.diag.report().requests.search.noResponse,{fetch:2,other:2});
   assert(!JSON.stringify(api.diag.report()).includes('PRIVATE'));
   api.pause=async()=>{api.stopped=true;};
-  await assert.rejects(api.call('search?text=PRIVATE'),/Остановлено/);assert.equal(calls,7);
+  await assert.rejects(api.call('search?text=PRIVATE'),/Остановлено/);assert.equal(calls,6);
 });
 
 test('Browser transport distinguishes invalid JSON, failed fetch and timeout without copying bodies',async()=>{

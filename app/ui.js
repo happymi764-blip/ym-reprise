@@ -1,6 +1,6 @@
 'use strict';
 const $=key=>document.getElementById(key);
-let api,engine,plan,done,account=false,busy=false,page=0,initialized=false,warning='';
+let api,engine,plan,done,account=false,busy=false,scanning=false,page=0,initialized=false,warning='';
 const options=()=>({index:$('index').checked,files:$('files').checked,prefer:$('prefer').checked,deep:$('deep').checked});
 const config=()=>({v:3,kind:$('src').value,...options()});
 let diag=new DiagnosticLog(),markRow,noticeTimer;
@@ -63,7 +63,11 @@ function refresh() {
   $('selected').textContent=found;
   $('picked').textContent=done?'Заменено':'Выбрано';
   $('scan').textContent=plan?.incomplete?'Продолжить проверку':'Проверить плейлист';
-  $('fresh').hidden=!plan;
+  $('quick').hidden=!!plan&&!scanning;
+  $('quick').disabled=!account||(busy&&!scanning)||!!(scanning&&(api?.quick||api?.stopped));
+  $('quick').textContent=scanning?(api?.quick?'Готовлю результат…':'Взять найденное'):'Быстрый подбор';
+  $('quick').title=scanning?'Завершить текущие запросы и показать найденное':'Сверить список с каталогами и кэшем без поиска по каждой песне';
+  $('fresh').hidden=!plan||busy;
   $('fresh').disabled=busy||!account;
   $('login').disabled=busy;
   $('signin').disabled=busy;
@@ -74,7 +78,7 @@ function refresh() {
   $('build').hidden=busy||!!done;
   $('stop').hidden=!busy||!account;
   $('open').hidden=!done?.pl?.playlistUuid;
-  $('auto').disabled=busy || (!done || !!done.problems || !!warning || !!plan?.incomplete) && !$('auto').checked;
+  $('auto').disabled=busy || (!done || !!done.problems || !!warning || !!plan?.incomplete || !!plan?.extraFailures) && !$('auto').checked;
   $('autoHelp').textContent=$('auto').checked?'При открытии Reprise создаст копию, если результат изменился. Используются автоматические совпадения.':
     done?'При открытии будут применяться автоматические совпадения для этого источника.':'Станет доступно после первой сборки. Работает с выбранным плейлистом.';
   document.querySelectorAll('.row select,.row .mark').forEach(x=>x.disabled=busy);
@@ -105,7 +109,7 @@ function renderRows() {
     failed:r.state==='error',untimed:!r.track.durationMs&&r.state!=='skipped',
     review:r.review&&!!(r.hits.length||r.files.length),
     all:true,marked:!!r.feedback,used:r.choice!=='keep',hits:r.files.length||r.hits.length,
-    suggested:r.suggested&&!r.manual,issues:r.state!=='checked'||r.failed,unmatched:r.state==='checked'&&!r.files.length&&!r.hits.length
+    suggested:r.suggested&&!r.manual,issues:r.state!=='checked'||r.failed||r.track.extraFailed,unmatched:r.state==='checked'&&!r.files.length&&!r.hits.length
   })[filter];
   const rows=plan.rows.filter(r=>visible(r)
     && (!term||[r.track.title,R.artist(r.track),r.old.id].join(' ').toLowerCase().includes(term)));
@@ -124,13 +128,15 @@ function renderRows() {
     left.append(title,desc);
     const state={pending:'В очереди',checked:'Проверено',partial:'Данные неполные',error:'Ошибка поиска',skipped:'Без поиска'}[r.state];
     const origin=r.provider?' · '+r.provider:r.file?' · '+(r.related?'Другое издание':'Точный ID')+' · файлов '+r.files.length:'';
-    left.append(el('small',state+origin,r.state==='checked'?'ok':'why'));
+    left.append(el('small',state+origin+
+      (r.fromCache?' · Кэш':t.searchMethod==='artistFallback'?' · Резервный поиск':t.searchMethod==='artist'?' · По исполнителю':'')+
+      (t.extraFailed?' · Сбой уточнения':t.reduced?' · Без уточнения':''),r.state==='checked'&&!t.extraFailed?'ok':'why'));
     const why=r.note || (r.manual?'':r.suggested?'Автоподбор по исполнителю, названию и длительности. Проверь звук.':
       r.file&&!options().files?'Есть файл в базе. Загрузка отключена.':
       r.choice==='keep'&&r.hits.length>1?'Несколько близких изданий. Выбери подходящее.':
       r.choice==='keep'&&(r.file||r.hits.length)?'Включи автовыбор или выбери версию.':
       r.state==='checked'&&!r.hits.length&&!r.file?
-        (t.extraFailed?'Часть дополнительных источников не ответила.':
+        (t.extraFailed?'Основной поиск выполнен. Уточнить результаты не удалось.':
          r.report?'Проверены и другие издания. Подходящей замены пока нет.':'Другая версия не найдена.'):'');
     if(why)left.append(el('small',why,'why'));
     const menu=el('select');menu.setAttribute('aria-label','Версия трека '+title.textContent);
@@ -199,6 +205,9 @@ function counts(){
     items.push('Поиск '+(sec>=60?Math.floor(sec/60)+' мин ':'')+(sec%60)+' с');
   }
   if(p.cached)items.push('Из кэша '+p.cached);
+  if(p.byArtist)items.push('По исполнителю '+p.byArtist+(p.viaFallback?' (резерв '+p.viaFallback+')':''));
+  if(p.extraFailures)items.push('Сбоев уточнения '+p.extraFailures);
+  if(p.reduced)items.push('Без уточнения '+p.reduced);
   if(p.pending)items.push('В очереди '+p.pending);
   if(p.skipped)items.push('Без поиска '+p.skipped);
   if(p.failures)items.push('Ошибок '+p.failures);
@@ -241,13 +250,13 @@ function changed(event) {
   }
   refresh();
 }
-async function scan(auto=false,fresh=false) {
+async function scan(auto=false,fresh=false,quick=false) {
   if(busy||!account)return;
-  busy=true;api.stopped=false;
-  const resume=!fresh&&plan?.incomplete&&plan.src===$('src').value?plan:null;
+  busy=true;scanning=true;api.stopped=false;api.quick=quick;
+  const resume=!fresh&&!quick&&plan?.incomplete&&plan.src===$('src').value?plan:null;
   if(resume)done=null;else clearView();
   refresh();
-  diag.reset('authorize',{...options(),fresh,automatic:auto});
+  diag.reset('authorize',{...options(),fresh,quick,automatic:auto});
   diag.checkpoint(plan,done,true);
   try {
     engine.put('last',config());
@@ -262,31 +271,36 @@ async function scan(auto=false,fresh=false) {
     api.check();
     diag.stage('metadata');
     const onUpdate=partial=>{plan=partial;diag.checkpoint(plan,done);summary();};
-    plan=await engine.analyze($('src').value,index,{...options(),fresh,onUpdate,resume});
-    finishLog(api.stopped?'stopped':plan.incomplete||warning||plan.partial?'partial':'ok');
+    plan=await engine.analyze($('src').value,index,{...options(),fresh,quick:api.quick,onUpdate,resume});
+    scanning=false;
+    finishLog(api.stopped?'stopped':plan.incomplete||warning||plan.partial||plan.extraFailures?'partial':'ok');
     if(resume&&!plan.failures&&$('filter').value==='failed'){$('filter').value='all';page=0;}
     summary();showResult();
-    if(auto&&!plan.incomplete&&!warning&&plan.rows.some(r=>r.choice!=='keep')) await save();
+    if(auto&&!api.quick&&!plan.incomplete&&!plan.extraFailures&&!warning&&plan.rows.some(r=>r.choice!=='keep')) await save();
   }catch(e){error(e);}
-  finally{busy=false;refresh();}
+  finally{scanning=false;busy=false;refresh();}
 }
 function showResult(){
   const found=plan.rows.some(r=>r.choice!=='keep');
   const retry=plan.failures+plan.pending;
   const review=plan.rows.filter(r=>r.review&&(r.hits.length||r.files.length)).length;
   const hint=review?' Проверь фильтр «Только вручную» ('+review+'). Длительность оригинала неизвестна.':'';
-  const label=plan.incomplete?(plan.stopped||'Есть ошибки поиска.')+' Нажми «Продолжить проверку».'+
+  const label=plan.quick&&!plan.stopped?'Быстрый подбор готов. В Яндексе осталось проверить '+retry+'. '+
+    (found?'Можно собрать копию сейчас или нажать «Продолжить проверку».':'Нажми «Продолжить проверку».'):
+    plan.incomplete?(plan.stopped||'Есть ошибки поиска.')+' Нажми «Продолжить проверку».'+
     (retry?' Осталось проверить '+retry+' из '+plan.read+'.':'')+' Остальные результаты сохранятся.':
     plan.rows.some(r=>r.file)&&!options().files?'Найдены файлы. Для их использования включи «Аудио из баз».':
     found?'Проверь выбор и нажми «Собрать копию».':
     review?'Автоматических замен нет.':
     'Однозначных замен нет. Проверь варианты в списке'+(!options().deep?' или включи расширенный поиск.':'.');
-  info(warning+label+hint,warning||plan.incomplete?'bad':found?'good':'');
+  const extra=plan.extraFailures?' Часть уточнений не удалась. Основные результаты сохранены.':'';
+  info(warning+label+extra+hint,warning||plan.failures||plan.stopped?'bad':found?'good':'');
 }
 async function save() {
+  api.quick=false;
   diag.stage('build');diag.checkpoint(plan,null,true);
   const result=await engine.build(plan);
-  done=result;finishLog(result.problems||plan.incomplete||warning||plan.partial?'partial':'ok');renderRows();
+  done=result;finishLog(result.problems||plan.incomplete||warning||plan.partial||plan.extraFailures?'partial':'ok');renderRows();
   $('kicker').textContent='ПРИВАТНЫЙ ПЛЕЙЛИСТ';
   $('title').textContent=result.pl.title;
   $('sub').textContent='На телефоне открой «Коллекция» → «Плейлисты» под тем же Яндекс ID.';
@@ -343,8 +357,13 @@ async function connect(onLaunch=false) {
 }
 for (const k of ['src','index','files','prefer','deep']) $(k).onchange=changed;
 $('scan').onclick=()=>scan();
+$('quick').onclick=()=>{
+  if(!scanning)return scan(false,false,true);
+  api.quick=true;diag.configure({quick:true});refresh();
+  info('Завершаю текущие запросы. Найденные варианты сохранятся…','',null);
+};
 $('fresh').onclick=()=>scan(false,true);
-$('stop').onclick=()=>{api.stopped=true;info('Останавливаю после текущей операции…');};
+$('stop').onclick=()=>{api.stopped=true;refresh();info('Останавливаю после текущей операции…');};
 $('build').onclick=build;
 $('login').onclick=()=>native('login').catch(error);
 $('signin').onclick=()=>account?scan():$('login').click();

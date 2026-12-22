@@ -17,7 +17,7 @@
 <body>
 <header>
   <div class="logo"><svg width="39" height="39" viewBox="0 0 40 40" aria-hidden="true"><rect x="0" y="0" width="40" height="40" rx="12" fill="#c5f578"/><path d="M8 18v5m6-11v16m6-20v24m6-19v14m6-10v6" stroke="#19211b" stroke-linecap="round" stroke-width="3"/></svg>Reprise</div>
-  <span class="muted">Яндекс Музыка · 0.4.1 β</span>
+  <span class="muted">Яндекс Музыка · 0.4.2 β</span>
   <button id="saveLog" title="Локальный JSON с техническими данными и твоими отметками. Отправки нет.">Сохранить лог</button>
   <button id="login">Войти в Яндекс Музыку</button>
 </header>
@@ -30,9 +30,10 @@
     <label class="opt"><input type="checkbox" id="index" checked><span>9 каталогов сообщества<small>Скачать списки с GitHub и сверить их с плейлистом на этом ПК.</small></span></label>
     <label class="opt"><input type="checkbox" id="files"><span>Аудио из баз<small>MP3, FLAC и AAC. GitHub увидит ID выбранных треков. Используй записи, на которые у тебя есть права.</small></span></label>
     <label class="opt"><input type="checkbox" id="prefer" checked><span>Автовыбор версий<small>Подобрать другое издание даже при двух метках E. Проверь предложения перед сборкой.</small></span></label>
-    <label class="opt"><input type="checkbox" id="deep"><span>Расширенный поиск<small>Больше запросов по всему плейлисту. Обычный режим тоже проверяет все песни.</small></span></label>
+    <label class="opt"><input type="checkbox" id="deep"><span>Расширенный поиск<small>Уточнять запросы в Яндексе. Обычный режим тоже проверяет весь список.</small></span></label>
+    <button class="scan" id="quick" disabled>Быстрый подбор</button>
     <button class="scan" id="scan" disabled>Проверить плейлист</button>
-    <button id="fresh" disabled hidden>Проверить заново без кэша</button>
+    <button id="fresh" disabled hidden title="Повторить даже успешные запросы. Это может занять много времени.">Заново без кэша · долго</button>
     <label class="opt" id="autoBox"><input type="checkbox" id="auto" disabled><span>Собирать при запуске<small id="autoHelp">Станет доступно после первой сборки. Работает с выбранным плейлистом.</small></span></label>
   </aside>
   <section>
@@ -41,7 +42,7 @@
       <h1 id="title">Другие версии треков</h1>
       <p id="sub">Собери приватную копию плейлиста. Исходный порядок и лайки сохранятся.</p>
       <div class="stats" id="stats" hidden>
-        <div><b id="total">0</b><small>Проверено полностью</small></div>
+        <div><b id="total">0</b><small>Проверено в Яндексе</small></div>
         <div><b id="flagged">0</b><small>С вариантами</small></div>
         <div><b id="selected">0</b><small id="picked">Выбрано</small></div>
       </div>

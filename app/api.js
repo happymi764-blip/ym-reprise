@@ -40,21 +40,43 @@ function httpError(status) {
 class MusicApi {
   constructor(send=native,pause=wait) {this.send=send;this.pause=pause;this.uid='';this.stopped=false;this.resetQueue();}
   check(){if(this.stopped) throw Error('Остановлено. Уже записанные треки останутся в приватных плейлистах.');}
-  async call(path,method='GET',body=null,format='form') {
+  // Keep the service's explicit backoff independent from transport errors.
+  observeSearch(status){
+    if(status!==0&&status!==200)return;
+    this.recentSearch.push(status);
+    if(this.recentSearch.length>12)this.recentSearch.shift();
+    if(status===0){
+      this.goodReads=0;
+      if(this.recentSearch.filter(x=>x===0).length>=3){
+        this.networkGap=Math.min(275,this.networkGap+55);
+        this.nextQuery=Math.max(this.nextQuery,Date.now()+this.networkGap);
+      }
+    }else if(++this.goodReads>=12){
+      this.goodReads=0;
+      this.networkGap=Math.max(165,this.networkGap-35);
+    }
+  }
+  async call(path,method='GET',body=null,format='form',extra=false) {
     this.check();
-    const q={path,method,body,format};
+    const q={path,method,body,format},search=path.startsWith('search?');
     const request=async()=>{
       const start=Date.now();
       let result;
       try{result=await this.send('music',{q});return result;}
-      finally{this.diag?.http(path,result?.status,Date.now()-start,result?.failure);}
+      finally{
+        if(search){
+          this.observeSearch(result?.status);
+          this.diag?.attempt?.(extra,this.networkGap);
+        }
+        this.diag?.http(path,result?.status,Date.now()-start,result?.failure);
+      }
     };
     let result=await request();
-    const search=path.startsWith('search?');
     // Retry only idempotent reads. All search attempts share the same paced queue.
-    const retryLimit=method!=='GET'?0:search?2:1;
+    const retryLimit=method!=='GET'||extra?0:search?2:1;
     for(let attempt=0;attempt<retryLimit;attempt++){
       if(result.status!==0&&(attempt>0||!(result.status>=500)))break;
+      if(search&&(this.quick||this.halt||attempt>0&&this.networkGap>165))break;
       const delay=search&&result.status===0?(attempt?1600:450):1200;
       if(result.retryAfter>0&&result.retryAfter*1000>delay)break;
       await this.pause(delay);
@@ -106,7 +128,7 @@ class MusicApi {
   async source(kind,progress=()=>{},index=new Map(),{resume,recent}={}){
     const p=await this.playlist(kind,true);
     if(resume&&!R.same(R.refs(p),resume.rows.map(r=>r.old)))
-      throw Error('Исходный плейлист изменился. Нажми «Проверить заново без кэша».');
+      throw Error('Исходный плейлист изменился. Нажми «Заново без кэша».');
     const records=new Map();
     const items=(p.tracks||[]).filter((_,i)=>!resume||['pending','error'].includes(resume.rows[i].state));
     for(const item of items){
@@ -143,7 +165,12 @@ class MusicApi {
     show();
     const optional=async fn=>{
       try{return await fn();}
-      catch(e){this.check();if([401,403,429].includes(e.status))throw e;this.diag?.error(e,'metadata');return null;}
+      catch(e){
+        this.check();
+        if([401,403,429].includes(e.status))throw e;
+        if(!e.deferred)this.diag?.error(e,'metadata');
+        return null;
+      }
     };
     // The compact playlist and the track endpoint sometimes omit different fields.
     for(let i=0;i<initial.length;i+=80){
@@ -161,7 +188,7 @@ class MusicApi {
     }
     // A cheap batch refresh can supply a newly available duration. Avoid repeating
     // individual detail calls for recently searched cards still missing the same field.
-    const remaining=()=>pending().filter(key=>!recent?.(records.get(key)));
+    const remaining=()=>this.quick?[]:pending().filter(key=>!recent?.(records.get(key)));
     if(remaining().length&&index.sources?.length){
       const meta=await optional(readCatalogMetadata);
       if(meta)for(const key of remaining()){
@@ -188,12 +215,14 @@ class MusicApi {
         }
       }
       for(const [album,trackIds] of albums){
+        if(this.quick)break;
         if(!trackIds.some(needs))continue;
         const list=await optional(()=>this.albumTracks(album));
         for(const entry of list||[])update(entry);
         show();
       }
       for(const id of remaining()){
+        if(this.quick)break;
         this.check();
         if(!needs(id))continue;
         const detail=await optional(()=>this.fullInfo(id));
@@ -243,6 +272,8 @@ class MusicApi {
   }
   resetQueue(){
     this.tail=Promise.resolve();this.nextQuery=0;this.spacing=165;
+    this.networkGap=165;this.goodReads=0;this.recentSearch=[];
+    this.artistGroups=new Map();this.discographies=new Map();
     this.details=new Map();this.cooling=null;this.halt=false;this.albums=new Map();this.artists=new Map();
   }
   async slot(){
@@ -257,8 +288,8 @@ class MusicApi {
       if(delay>0)await this.pause(delay);
       if(this.cooling)await this.cooling;
       this.check();
-      if(this.halt)throw Object.assign(Error('Проверка приостановлена'),{deferred:true});
-      this.nextQuery=Date.now()+this.spacing;
+      if(this.halt||this.quick)throw Object.assign(Error('Проверка приостановлена'),{deferred:true});
+      this.nextQuery=Date.now()+Math.max(this.spacing,this.networkGap);
     }finally{unlock();}
   }
   async throttle(seconds,notice){
@@ -266,15 +297,15 @@ class MusicApi {
       if(this.diag)this.diag.pauseSeconds+=seconds;
       this.spacing=Math.min(1400,this.spacing*2);
       this.cooling=(async()=>{
-        for(let s=seconds;s>0;s--){this.check();notice(s);await this.pause(1000);}
+        for(let s=seconds;s>0;s--){this.check();if(this.quick)break;notice(s);await this.pause(1000);}
       })().finally(()=>{this.cooling=null;});
     }
     await this.cooling;
   }
-  async limited(path,notice=()=>{}){
+  async limited(path,notice=()=>{},extra=false){
     for(let tries=0;;tries++){
       await this.slot();
-      try{return await this.call(path);}
+      try{return await this.call(path,'GET',null,'form',extra);}
       catch(e){
         if(e.status!==429)throw e;
         const seconds=Math.max(15*(tries+1),Number(e.retryAfter)||0);
@@ -325,19 +356,77 @@ class MusicApi {
     }
     return this.artists.get(key);
   }
+  prepareSearch(tracks){
+    // Count distinct uncached recordings, not repeated playlist positions.
+    for(const t of tracks){
+      const artist=String(t.artists?.[0]?.id);
+      if(!R.pos(artist)||!t.durationMs||R.report(t)||R.isClean(t))continue;
+      if(!this.artistGroups.has(artist))this.artistGroups.set(artist,[]);
+      this.artistGroups.get(artist).push(t);
+    }
+  }
+  async artistMatches(track,notice,fallback=false){
+    const artist=String(track.artists?.[0]?.id),group=this.artistGroups.get(artist);
+    const count=group?.length||0;
+    if(!track.durationMs||!R.pos(artist)||R.report(track)||R.isClean(track)||(!fallback&&count<5))return null;
+    if(!this.discographies.has(artist)){
+      const maxPages=Math.min(8,Math.max(1,Math.floor(count/2)));
+      const read=async()=>{
+        const byId=new Map();
+        let total;
+        for(let page=0;page<maxPages;page++){
+          const response=await this.limited('artists/'+artist+'/tracks?page='+page+'&page-size=100',notice,true);
+          const list=response?.tracks,pager=response?.pager,n=Number(pager?.total);
+          if(!Number.isSafeInteger(n)||n<1||n>100*maxPages||!Array.isArray(list)||!list.length||
+             (page&&n!==total)||(pager.page!=null&&+pager.page!==page))return null;
+          total=n;
+          for(const item of list){
+            const t=R.normalize(item),id=R.id(t.id);
+            if(!R.pos(id)||byId.has(id)||!t.title||!t.durationMs||!t.artists.some(a=>String(a.id)===artist))return null;
+            byId.set(id,t);
+          }
+          if(byId.size===total){
+            // Keep only matching cards across artists, not the entire catalog.
+            const results=new Map();
+            for(const t of group||[track]){
+              if(!R.sameSong(t,byId.get(R.id(t.id))))continue;
+              const hits=[];
+              for(const candidate of byId.values())if(R.sameSong(t,candidate))hits.push(candidate);
+              results.set(t,hits);
+            }
+            return results;
+          }
+          if(byId.size>total)return null;
+        }
+        return null;
+      };
+      // A missing or truncated discography never counts as a completed search.
+      this.discographies.set(artist,read().catch(e=>{
+        if(this.stopped||e.deferred||[401,403,429].includes(e.status))throw e;
+        return null;
+      }));
+    }
+    const matches=await this.discographies.get(artist);
+    return matches?.get(track)||null;
+  }
   async search(track,deep=false,notice=()=>{},direct=false) {
+    const grouped=await this.artistMatches(track,notice);
+    if(grouped){
+      track.searchMethod='artist';
+      return grouped;
+    }
     const primary=track.artists?.[0]?.name || R.artist(track);
     const {title,guests}=R.credits(track);
     const first=[primary,title].filter(Boolean).join(' ');
     const report=R.report(track);
     const tried=new Set(),hits=[];
-    const ask=async(term,page=0,kind='track')=>{
+    const ask=async(term,page=0,kind='track',extra=false)=>{
       const text=term.replace(/\s+/g,' ').trim();
       const key=kind+'/'+page+'/'+text.toLowerCase();
       if(!text||tried.has(key))return {};
       tried.add(key);
       const params=new URLSearchParams({text,type:kind,page:String(page),nocorrect:'true'});
-      const res=await this.limited('search?'+params,notice);
+      const res=await this.limited('search?'+params,notice,extra);
       const field=kind+'s';
       if(!res||typeof res!=='object'||(!(field in res)&&!('searchRequestId' in res)&&!('text' in res))||
         (res[field]&&!Array.isArray(res[field].results)&&res[field].total!==0))
@@ -353,32 +442,51 @@ class MusicApi {
       }
       return result;
     };
-    const page=await ask(first);
+    let page;
+    try{page=await ask(first);}
+    catch(e){
+      if(this.stopped||e.deferred||e.status!==0)throw e;
+      const backup=await this.artistMatches(track,notice,true);
+      if(!backup)throw e;
+      track.searchMethod='artistFallback';
+      return backup;
+    }
+    const optional=async fn=>{
+      try{return await fn();}
+      catch(e){
+        if(this.stopped||[401,403,429].includes(e.status))throw e;
+        if(e.deferred){
+          if(!this.quick)throw e;
+          track.reduced=true;
+        }else track.extraFailed=true;
+        return null;
+      }
+    };
+    const extraQuery=(term,page=0,kind='track')=>optional(()=>ask(term,page,kind,true));
     const precise=()=>hits.some(t=>R.match(track,t));
-    if(deep && page.total>hits.length && hits.length && (!direct||report))await ask(first,1);
+    const containsOriginal=()=>hits.some(t=>R.id(t.id)===R.id(track.id));
+    const targeted=report||R.isClean(track)||guests.length||track.artists?.length>1;
+    // Additional requests cannot invalidate a valid first page. When the network
+    // is struggling, avoid generic "explicit" probes that repeat a known recording.
+    if(deep && page.total>hits.length && hits.length && (!direct||report)&&!precise())
+      await extraQuery(first,1);
     if((!direct||report)&&!precise()&&(deep||guests.length||track.artists?.length>1||report)){
       const full=[R.artist(track),...guests,title].join(' ');
-      await ask(full===first?title+' '+primary+' explicit':full);
+      if(targeted||!containsOriginal()||this.networkGap===165)
+        await extraQuery(full===first?title+' '+primary+' explicit':full);
+      else track.reduced=true;
     }
     if(report&&!direct){
-      const optional=async fn=>{
-        try{return await fn();}
-        catch(e){
-          if(this.stopped||e.deferred||[401,403,429].includes(e.status))throw e;
-          track.extraFailed=true;
-          return null;
-        }
-      };
       const info=await optional(()=>this.fullInfo(track.id,notice));
       if(info?.track && R.id(info.track.id)===R.id(track.id)){
         for(const h of [...(info.alsoInAlbums||[]),...(info.similarTracks||[]),info.track.matchedTrack]){
           if(h?.id)hits.push(R.normalize(h));
         }
       }
-      for(const name of report.names)await optional(()=>ask(report.artist+' '+name));
+      for(const name of report.names)await extraQuery(report.artist+' '+name);
       if(report.album){
-        await optional(()=>ask(report.artist+' '+report.album+' '+report.names[0]));
-        const albums=await optional(()=>ask(report.artist+' '+report.album,0,'album'));
+        await extraQuery(report.artist+' '+report.album+' '+report.names[0]);
+        const albums=await extraQuery(report.artist+' '+report.album,0,'album');
         const artist=track.artists?.[0];
         const clean=s=>String(s||'').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
         const matches=(albums?.results||[]).filter(a=>R.pos(a.id)&&
