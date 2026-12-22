@@ -67,6 +67,9 @@ function refresh() {
   $('quick').disabled=!account||(busy&&!scanning)||!!(scanning&&(api?.quick||api?.stopped));
   $('quick').textContent=scanning?(api?.quick?'Готовлю результат…':'Взять найденное'):'Быстрый подбор';
   $('quick').title=scanning?'Завершить текущие запросы и показать найденное':'Сверить список с каталогами и кэшем без поиска по каждой песне';
+  $('refine').hidden=busy||!plan?.refinable||plan.incomplete;
+  $('refine').disabled=busy||!account;
+  $('refine').textContent='Повторить уточнения ('+(plan?.refinable||0)+')';
   $('fresh').hidden=!plan||busy;
   $('fresh').disabled=busy||!account;
   $('login').disabled=busy;
@@ -106,7 +109,7 @@ function renderRows() {
   if(!plan)return;
   const term=$('find').value.toLowerCase().trim(), filter=$('filter').value;
   const visible=r=>({
-    failed:r.state==='error',untimed:!r.track.durationMs&&r.state!=='skipped',
+    failed:r.state==='error',limited:r.track.extraFailed||r.track.reduced,untimed:!r.track.durationMs&&r.state!=='skipped',
     review:r.review&&!!(r.hits.length||r.files.length),
     all:true,marked:!!r.feedback,used:r.choice!=='keep',hits:r.files.length||r.hits.length,
     suggested:r.suggested&&!r.manual,issues:r.state!=='checked'||r.failed||r.track.extraFailed,unmatched:r.state==='checked'&&!r.files.length&&!r.hits.length
@@ -129,7 +132,7 @@ function renderRows() {
     const state={pending:'В очереди',checked:'Проверено',partial:'Данные неполные',error:'Ошибка поиска',skipped:'Без поиска'}[r.state];
     const origin=r.provider?' · '+r.provider:r.file?' · '+(r.related?'Другое издание':'Точный ID')+' · файлов '+r.files.length:'';
     left.append(el('small',state+origin+
-      (r.fromCache?' · Кэш':t.searchMethod==='artistFallback'?' · Резервный поиск':t.searchMethod==='artist'?' · По исполнителю':'')+
+      (r.fromCache?' · Кэш':t.searchMethod==='titleFallback'?' · По названию':t.searchMethod==='artistFallback'?' · Резервный поиск':t.searchMethod==='artist'?' · По исполнителю':'')+
       (t.extraFailed?' · Сбой уточнения':t.reduced?' · Без уточнения':''),r.state==='checked'&&!t.extraFailed?'ok':'why'));
     const why=r.note || (r.manual?'':r.suggested?'Автоподбор по исполнителю, названию и длительности. Проверь звук.':
       r.file&&!options().files?'Есть файл в базе. Загрузка отключена.':
@@ -147,8 +150,12 @@ function renderRows() {
       menu.add(opt('id:'+h.id,duration+(R.isExplicit(h)?'E · ':'Без метки · ')+(h.albums?.[0]?.title||h.title)+' · '+h.id));
     }
     if(r.file && options().files){
-      menu.add(opt('file','Авто · '+(r.exact||r.files.length)+' ист.'));
-      for(const f of r.files)menu.add(opt('file:'+f.key,(f.format==='auto'?'Аудио':f.format.toUpperCase())+' · '+f.source+' · '+f.ref));
+      if(!r.review||r.exact)menu.add(opt('file','Авто · '+(r.exact||r.files.length)+' ист.'));
+      for(const f of r.files){
+        const sec=Math.round(f.ms/1000);
+        const duration=r.review&&sec?Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0')+' · ':'';
+        menu.add(opt('file:'+f.key,duration+(f.format==='auto'?'Аудио':f.format.toUpperCase())+' · '+f.source+' · '+f.ref));
+      }
     }
     if(r.local)menu.add(opt('local','С ПК · '+r.local.local.name));
     if(R.pos(r.old.id)&&t.durationMs&&t.title&&t.type!=='podcast-episode')menu.add(opt('pick','Выбрать файл с ПК…'));
@@ -206,6 +213,8 @@ function counts(){
   }
   if(p.cached)items.push('Из кэша '+p.cached);
   if(p.byArtist)items.push('По исполнителю '+p.byArtist+(p.viaFallback?' (резерв '+p.viaFallback+')':''));
+  if(p.viaTitle)items.push('По названию после сбоя '+p.viaTitle);
+  if(p.refined)items.push('Уточнено '+p.refined);
   if(p.extraFailures)items.push('Сбоев уточнения '+p.extraFailures);
   if(p.reduced)items.push('Без уточнения '+p.reduced);
   if(p.pending)items.push('В очереди '+p.pending);
@@ -250,13 +259,13 @@ function changed(event) {
   }
   refresh();
 }
-async function scan(auto=false,fresh=false,quick=false) {
+async function scan(auto=false,fresh=false,quick=false,refine=false) {
   if(busy||!account)return;
-  busy=true;scanning=true;api.stopped=false;api.quick=quick;
-  const resume=!fresh&&!quick&&plan?.incomplete&&plan.src===$('src').value?plan:null;
+  busy=true;scanning=!refine;api.stopped=false;api.quick=quick;
+  const resume=!fresh&&!quick&&(plan?.incomplete||refine)&&plan?.src===$('src').value?plan:null;
   if(resume)done=null;else clearView();
   refresh();
-  diag.reset('authorize',{...options(),fresh,quick,automatic:auto});
+  diag.reset('authorize',{...options(),fresh,quick,refine,automatic:auto});
   diag.checkpoint(plan,done,true);
   try {
     engine.put('last',config());
@@ -271,10 +280,11 @@ async function scan(auto=false,fresh=false,quick=false) {
     api.check();
     diag.stage('metadata');
     const onUpdate=partial=>{plan=partial;diag.checkpoint(plan,done);summary();};
-    plan=await engine.analyze($('src').value,index,{...options(),fresh,quick:api.quick,onUpdate,resume});
+    plan=await engine.analyze($('src').value,index,{...options(),fresh,quick:api.quick,onUpdate,resume,refine});
     scanning=false;
     finishLog(api.stopped?'stopped':plan.incomplete||warning||plan.partial||plan.extraFailures?'partial':'ok');
     if(resume&&!plan.failures&&$('filter').value==='failed'){$('filter').value='all';page=0;}
+    if(refine&&!plan.refinable&&$('filter').value==='limited'){$('filter').value='all';page=0;}
     summary();showResult();
     if(auto&&!api.quick&&!plan.incomplete&&!plan.extraFailures&&!warning&&plan.rows.some(r=>r.choice!=='keep')) await save();
   }catch(e){error(e);}
@@ -289,11 +299,12 @@ function showResult(){
     (found?'Можно собрать копию сейчас или нажать «Продолжить проверку».':'Нажми «Продолжить проверку».'):
     plan.incomplete?(plan.stopped||'Есть ошибки поиска.')+' Нажми «Продолжить проверку».'+
     (retry?' Осталось проверить '+retry+' из '+plan.read+'.':'')+' Остальные результаты сохранятся.':
+    plan.stopped?plan.stopped+' Сохранены предыдущие результаты.':
     plan.rows.some(r=>r.file)&&!options().files?'Найдены файлы. Для их использования включи «Аудио из баз».':
     found?'Проверь выбор и нажми «Собрать копию».':
     review?'Автоматических замен нет.':
     'Однозначных замен нет. Проверь варианты в списке'+(!options().deep?' или включи расширенный поиск.':'.');
-  const extra=plan.extraFailures?' Часть уточнений не удалась. Основные результаты сохранены.':'';
+  const extra=plan.refinable&&!plan.incomplete?' Для '+plan.refinable+' треков доступна кнопка «Повторить уточнения».':'';
   info(warning+label+extra+hint,warning||plan.failures||plan.stopped?'bad':found?'good':'');
 }
 async function save() {
@@ -362,6 +373,7 @@ $('quick').onclick=()=>{
   api.quick=true;diag.configure({quick:true});refresh();
   info('Завершаю текущие запросы. Найденные варианты сохранятся…','',null);
 };
+$('refine').onclick=()=>scan(false,false,false,true);
 $('fresh').onclick=()=>scan(false,true);
 $('stop').onclick=()=>{api.stopped=true;refresh();info('Останавливаю после текущей операции…');};
 $('build').onclick=build;

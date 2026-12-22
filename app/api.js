@@ -56,7 +56,7 @@ class MusicApi {
       this.networkGap=Math.max(165,this.networkGap-35);
     }
   }
-  async call(path,method='GET',body=null,format='form',extra=false) {
+  async call(path,method='GET',body=null,format='form',mode='standard') {
     this.check();
     const q={path,method,body,format},search=path.startsWith('search?');
     const request=async()=>{
@@ -66,14 +66,15 @@ class MusicApi {
       finally{
         if(search){
           this.observeSearch(result?.status);
-          this.diag?.attempt?.(extra,this.networkGap);
+          this.diag?.attempt?.(mode,this.networkGap);
         }
         this.diag?.http(path,result?.status,Date.now()-start,result?.failure);
       }
     };
     let result=await request();
     // Retry only idempotent reads. All search attempts share the same paced queue.
-    const retryLimit=method!=='GET'||extra?0:search?2:1;
+    // Reserve the third attempt for a different title-only query.
+    const retryLimit=method!=='GET'||mode==='extra'||mode==='title'?0:search&&mode!=='primary'?2:1;
     for(let attempt=0;attempt<retryLimit;attempt++){
       if(result.status!==0&&(attempt>0||!(result.status>=500)))break;
       if(search&&(this.quick||this.halt||attempt>0&&this.networkGap>165))break;
@@ -302,10 +303,10 @@ class MusicApi {
     }
     await this.cooling;
   }
-  async limited(path,notice=()=>{},extra=false){
+  async limited(path,notice=()=>{},mode='standard'){
     for(let tries=0;;tries++){
       await this.slot();
-      try{return await this.call(path,'GET',null,'form',extra);}
+      try{return await this.call(path,'GET',null,'form',mode);}
       catch(e){
         if(e.status!==429)throw e;
         const seconds=Math.max(15*(tries+1),Number(e.retryAfter)||0);
@@ -368,14 +369,14 @@ class MusicApi {
   async artistMatches(track,notice,fallback=false){
     const artist=String(track.artists?.[0]?.id),group=this.artistGroups.get(artist);
     const count=group?.length||0;
-    if(!track.durationMs||!R.pos(artist)||R.report(track)||R.isClean(track)||(!fallback&&count<5))return null;
+    if(!track.durationMs||!R.pos(artist)||R.report(track)||R.isClean(track)||(!fallback&&count<5&&!this.discographies.has(artist)))return null;
     if(!this.discographies.has(artist)){
       const maxPages=Math.min(8,Math.max(1,Math.floor(count/2)));
       const read=async()=>{
         const byId=new Map();
         let total;
         for(let page=0;page<maxPages;page++){
-          const response=await this.limited('artists/'+artist+'/tracks?page='+page+'&page-size=100',notice,true);
+          const response=await this.limited('artists/'+artist+'/tracks?page='+page+'&page-size=100',notice,'extra');
           const list=response?.tracks,pager=response?.pager,n=Number(pager?.total);
           if(!Number.isSafeInteger(n)||n<1||n>100*maxPages||!Array.isArray(list)||!list.length||
              (page&&n!==total)||(pager.page!=null&&+pager.page!==page))return null;
@@ -409,8 +410,10 @@ class MusicApi {
     const matches=await this.discographies.get(artist);
     return matches?.get(track)||null;
   }
-  async search(track,deep=false,notice=()=>{},direct=false) {
-    const grouped=await this.artistMatches(track,notice);
+  async search(track,deep=false,notice=()=>{},direct=false,refine=null) {
+    const report=R.report(track);
+    const retryOnly=refine&&!report&&Number.isInteger(refine.mask)&&refine.mask>=1&&refine.mask<=3;
+    const grouped=!refine&&await this.artistMatches(track,notice);
     if(grouped){
       track.searchMethod='artist';
       return grouped;
@@ -418,15 +421,14 @@ class MusicApi {
     const primary=track.artists?.[0]?.name || R.artist(track);
     const {title,guests}=R.credits(track);
     const first=[primary,title].filter(Boolean).join(' ');
-    const report=R.report(track);
     const tried=new Set(),hits=[];
-    const ask=async(term,page=0,kind='track',extra=false)=>{
+    const ask=async(term,page=0,kind='track',mode='extra')=>{
       const text=term.replace(/\s+/g,' ').trim();
       const key=kind+'/'+page+'/'+text.toLowerCase();
       if(!text||tried.has(key))return {};
       tried.add(key);
       const params=new URLSearchParams({text,type:kind,page:String(page),nocorrect:'true'});
-      const res=await this.limited('search?'+params,notice,extra);
+      const res=await this.limited('search?'+params,notice,mode);
       const field=kind+'s';
       if(!res||typeof res!=='object'||(!(field in res)&&!('searchRequestId' in res)&&!('text' in res))||
         (res[field]&&!Array.isArray(res[field].results)&&res[field].total!==0))
@@ -435,6 +437,7 @@ class MusicApi {
       if(kind==='track')for(const entry of result.results||[]){
         const t=R.normalize(entry);
         if(!R.pos(t.id))continue;
+        if(mode==='title'&&!R.sameCredits(track,t))continue;
         // Recover only from an exact ID, never from the title of a different song.
         if(R.id(t.id)===R.id(track.id)&&R.missing(track).length)
           Object.assign(track,R.normalize(t,track),{id:R.id(track.id)});
@@ -443,13 +446,31 @@ class MusicApi {
       return result;
     };
     let page;
-    try{page=await ask(first);}
-    catch(e){
-      if(this.stopped||e.deferred||e.status!==0)throw e;
-      const backup=await this.artistMatches(track,notice,true);
-      if(!backup)throw e;
-      track.searchMethod='artistFallback';
-      return backup;
+    if(!retryOnly){
+      const canShorten=!!(primary&&title&&first!==title);
+      try{page=await ask(first,0,'track',canShorten?'primary':'standard');}
+      catch(e){
+        if(this.stopped||e.deferred||e.status!==0||e.retryAfter>0)throw e;
+        // A response to a broader query may consist entirely of namesakes.
+        // Require a verified recording or a valid manual choice before using it.
+        let verified=false;
+        if(canShorten){
+          try{await ask(title,0,'track','title');}
+          catch(err){
+            if(this.stopped||err.deferred||[401,403,429].includes(err.status)||err.retryAfter>0)throw err;
+          }
+          verified=hits.some(h=>R.id(h.id)===R.id(track.id)&&
+            (!track.durationMs||R.sameSong(track,h)))||
+            (track.durationMs?R.candidates(track,hits,new Map(),true).length>0:hits.some(h=>R.forReview(track,h)));
+          if(verified)track.searchMethod='titleFallback';
+        }
+        if(!verified){
+          const backup=await this.artistMatches(track,notice,true);
+          if(!backup)throw e;
+          track.searchMethod='artistFallback';
+          return backup;
+        }
+      }
     }
     const optional=async fn=>{
       try{return await fn();}
@@ -462,19 +483,30 @@ class MusicApi {
         return null;
       }
     };
-    const extraQuery=(term,page=0,kind='track')=>optional(()=>ask(term,page,kind,true));
+    // Only store a bit mask of missed steps. Rebuild requests from validated
+    // track metadata, never from URLs or query strings in local storage.
+    const extraQuery=async(term,page=0,kind='track')=>{
+      const result=await optional(()=>ask(term,page,kind));
+      if(!report&&result===null)track.retryMask=(track.retryMask||0)|(page?1:2);
+      return result;
+    };
+    const full=[R.artist(track),...guests,title].join(' ');
+    const more=full===first?title+' '+primary+' explicit':full;
+    if(retryOnly){
+      if(refine.mask&1)await extraQuery(first,1);
+      if(refine.mask&2)await extraQuery(more);
+      return hits;
+    }
     const precise=()=>hits.some(t=>R.match(track,t));
     const containsOriginal=()=>hits.some(t=>R.id(t.id)===R.id(track.id));
     const targeted=report||R.isClean(track)||guests.length||track.artists?.length>1;
     // Additional requests cannot invalidate a valid first page. When the network
     // is struggling, avoid generic "explicit" probes that repeat a known recording.
-    if(deep && page.total>hits.length && hits.length && (!direct||report)&&!precise())
+    if(deep && page?.total>hits.length && hits.length && (!direct||report)&&!precise())
       await extraQuery(first,1);
     if((!direct||report)&&!precise()&&(deep||guests.length||track.artists?.length>1||report)){
-      const full=[R.artist(track),...guests,title].join(' ');
-      if(targeted||!containsOriginal()||this.networkGap===165)
-        await extraQuery(full===first?title+' '+primary+' explicit':full);
-      else track.reduced=true;
+      if(refine||targeted||!containsOriginal()||this.networkGap===165)await extraQuery(more);
+      else {track.reduced=true;track.retryMask=(track.retryMask||0)|2;}
     }
     if(report&&!direct){
       const info=await optional(()=>this.fullInfo(track.id,notice));

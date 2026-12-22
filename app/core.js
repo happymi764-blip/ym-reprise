@@ -210,8 +210,19 @@ const Reprise = (() => {
     };
     // A new pressing may have a different ID for the same recording.
     if(Sources.plausible(r.old.id) && r.track.type!=='podcast-episode'){
-      for(const h of hits)if(sameSong(r.track,h))
-        for(const f of Sources.entries(index,id(h.id)))add(f);
+      for(const h of hits){
+        if(sameSong(r.track,h)){
+          for(const f of Sources.entries(index,id(h.id)))add(f);
+        }else if(r.review&&forReview(r.track,h)){
+          // An indexed edition is excluded from the Yandex menu. Offer its
+          // independently timed file for manual review without timing the original.
+          for(const f of Sources.entries(index,id(h.id))){
+            if(f.ref!==id(h.id)||found.some(v=>v.key===f.key))continue;
+            if(f.ms&&Math.abs(f.ms-h.durationMs)>5000)continue;
+            found.push({...f,ms:f.ms||h.durationMs});
+          }
+        }
+      }
       for(const {file,info} of Sources.similar(index,r.track))if(sameSong(r.track,info))add(file);
     }
     r.files=found;r.file=found[0]||null;
@@ -281,6 +292,6 @@ const Reprise = (() => {
     }
     return cur;
   }
-  return {pos,id,validId,ref,refs,same,parseIndex,isClean,isExplicit,artist,strip,credits,normalize,missing,report,rank,tolerance,fits,sameSong,forReview,match,candidates,row,decide,choose,selected,assertOutput,append};
+  return {pos,id,validId,ref,refs,same,parseIndex,isClean,isExplicit,artist,strip,credits,normalize,missing,report,rank,tolerance,fits,sameSong,sameCredits,forReview,match,candidates,row,decide,choose,selected,assertOutput,append};
 })();
 if (typeof module!=='undefined') module.exports=Reprise;
