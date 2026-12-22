@@ -11,17 +11,20 @@ class Engine {
     const resume=!opts.fresh&&opts.resume?.src===String(src)&&opts.resume.incomplete?opts.resume:null;
     this.progress(resume?'Сверяю порядок перед продолжением':'Читаю весь плейлист',0,1);
     const start=Date.now();
-    api.resetQueue?.();
+    api.resetQueue?.();api.quick=!!opts.quick;
     const cacheKey='search.2',ttl=24*60*60*1000,partialTTL=30*60*1000;
     let old={};
-    if(!opts.fresh)try{old=this.get(cacheKey)||{};}catch{/* A damaged cache can be rebuilt. */}
+    // A forced refresh bypasses reads but must not erase successful entries
+    // from a previous scan if this one is interrupted or fails.
+    try{old=this.get(cacheKey)||{};}catch{/* A damaged cache can be rebuilt. */}
     const cache=new Map();
     const key=(t,mode,flag,reported)=>JSON.stringify([String(t.id),t.title,t.version,t.durationMs,
       t.artists?.map(a=>a.id),mode,!!flag,...(reported?['reported-v3']:[]),
       ...(!t.durationMs?['manual-1',C.artist(t),!!opts.files]:[])]);
     const valid=v=>v&&Array.isArray(v.hits)&&Number.isFinite(v.time)&&v.time<=Date.now()&&
-      Date.now()-v.time<(v.partial?partialTTL:ttl);
+      Date.now()-v.time<(v.partial||v.limited?partialTTL:ttl);
     const savedFor=r=>{
+      if(opts.fresh)return;
       for(const deep of (opts.deep?[true]:[false,true])){
         const v=old[key(r.track,deep,r.flagged,C.report(r.track))];
         if(valid(v)&&Boolean(v.partial)===!r.track.durationMs)return v;
@@ -38,7 +41,7 @@ class Engine {
       return current;
     });
     if(!rows.length)throw Error('В этом плейлисте нет треков.');
-    const plan={src:String(src),name:String(src)==='3'?'Мне нравится':pl.title,rows,
+    const plan={byArtist:0,viaFallback:0,extraFailures:0,reduced:0,quick:false,src:String(src),name:String(src)==='3'?'Мне нравится':pl.title,rows,
       failures:0,checked:0,cached:0,partialCached:0,retained:0,skipped:0,partial:0,recovered:pl.recovered||0,
       read:rows.length,stopped:'',index};
     // Only filtered candidates are cached. Untimed candidates remain manual-only.
@@ -62,15 +65,36 @@ class Engine {
     let consecutive=0,visited=0,lastDisplay=-Infinity,at=0,changes=0;
     const show=(label='Обработано',force=false)=>{
       const now=Date.now();
-      if(!force && now-lastDisplay<300 && visited!==rows.length)return;
+      if(!force && now-lastDisplay<(rows.length>500?600:300) && visited!==rows.length)return;
       lastDisplay=now;
       plan.pending=rows.length-visited;
       this.progress(label,visited,rows.length);
       opts.onUpdate?.(plan);
     };
     const jobs=[],unique=new Map();
+    const manual=new Map();
+    if(resume)for(let i=0;i<rows.length;i++){
+      const previous=resume.rows[i];
+      if(previous.manual&&previous!==rows[i])manual.set(rows[i],previous);
+    }
+    const restoreChoice=r=>{
+      const prior=manual.get(r);
+      if(!prior)return;
+      if(prior.choice==='local'&&prior.local&&r.track.durationMs===prior.track.durationMs)r.local=prior.local;
+      const choice=prior.choice;
+      const available=choice==='keep'||choice==='local'&&r.local||
+        choice==='file'&&opts.files&&r.file||opts.files&&r.files.some(f=>'file:'+f.key===choice)||
+        r.hits.some(t=>'id:'+t.id===choice);
+      r.manual=true;r.suggested=false;
+      r.choice=available?choice:'keep';
+      if(!available)r.note='Прошлый ручной вариант недоступен. Проверь выбор.';
+    };
     const process=(r,hits,fromCache=false)=>{
       C.decide(r,hits,index,opts.files,opts.deep,opts.prefer);
+      if(!fromCache&&['artist','artistFallback'].includes(r.track.searchMethod))plan.byArtist++;
+      if(!fromCache&&r.track.searchMethod==='artistFallback')plan.viaFallback++;
+      if(r.track.extraFailed)plan.extraFailures++;
+      if(r.track.reduced)plan.reduced++;
       const missing=C.missing(r.track);
       if(missing.length){
         r.state='partial';r.note='Поиск выполнен, для сравнения отсутствуют данные — '+missing.join(', ')+'.';
@@ -81,7 +105,7 @@ class Engine {
         r.state='checked';plan.checked++;
         if(fromCache)plan.cached++;
       }
-      visited++;
+      restoreChoice(r);visited++;
     };
     for(const r of rows){
       if(r.state!=='pending'){
@@ -89,11 +113,13 @@ class Engine {
         if(r.state==='checked')plan.checked++;
         if(r.state==='partial')plan.partial++;
         if(r.state==='skipped')plan.skipped++;
+        if(r.track.extraFailed)plan.extraFailures++;
+        if(r.track.reduced)plan.reduced++;
         continue;
       }
       const t=r.track;
       C.decide(r,[],index,opts.files,opts.deep,opts.prefer);
-      if(!C.pos(r.old.id)||t.type==='podcast-episode'||!t.title){
+      if(!C.pos(r.old.id)||t.type==='podcast-episode'||!t.title&&!api.quick){
         r.state='skipped';plan.skipped++;
         r.note=!C.pos(r.old.id)?'Личная загрузка. Сохранена как есть.':
           t.type==='podcast-episode'?'Подкаст. Сохранён как есть.':
@@ -102,11 +128,15 @@ class Engine {
         visited++;continue;
       }
       const k=key(t,!!opts.deep,r.flagged,r.report);
-      const saved=savedFor(r);
+      const saved=resume?null:savedFor(r);
       if(saved&&(!C.missing(t).length||saved.partial&&C.artist(t))){
+        if(saved.limited==='extra')t.extraFailed=true;
+        if(saved.limited==='reduced')t.reduced=true;
+        r.fromCache=true;
         process(r,saved.hits,true);
         continue;
       }
+      restoreChoice(r);
       if(!unique.has(k)){
         const job={batch:[]};
         unique.set(k,job);jobs.push(job);
@@ -115,9 +145,10 @@ class Engine {
     }
     // Resolve previously reported songs first. Only the search queue is reordered.
     jobs.sort((a,b)=>Number(!!b.batch[0].report)-Number(!!a.batch[0].report));
+    api.prepareSearch?.(jobs.map(job=>job.batch[0].track));
     show('Обработано',true);
     const worker=async()=>{
-      while(!plan.stopped&&!api.stopped&&at<jobs.length){
+      while(!plan.stopped&&!api.stopped&&!api.quick&&at<jobs.length){
         const {batch}=jobs[at++],r=batch[0],t=r.track;
         const wasMissing=C.missing(t).length>0;
         try{
@@ -127,9 +158,11 @@ class Engine {
           const partial=!t.durationMs;
           const kept=hits.filter(h=>partial?C.forReview(t,h):C.sameSong(t,h)).map(compact);
           api.diag?.search(hits.length,kept.length,partial);
-          if((!C.missing(t).length||partial&&t.title&&C.artist(t))&&!t.extraFailed){
+          if(!C.missing(t).length||partial&&t.title&&C.artist(t)){
             const savedKey=key(t,!!opts.deep,r.flagged,r.report);
-            cache.set(savedKey,{time:Date.now(),hits:kept,partial});
+            const limited=t.extraFailed?'extra':t.reduced?'reduced':undefined;
+            if(!limited||!valid(old[savedKey])||old[savedKey].limited)
+              cache.set(savedKey,{time:Date.now(),hits:kept,partial,limited});
             if(++changes%40===0)flush();
           }
           for(const item of batch){
@@ -138,11 +171,16 @@ class Engine {
               const restored=C.row({...item.old,track:{...t}},index);
               Object.assign(item,restored);plan.recovered++;
             }
+            if(item.track!==t){
+              item.track.searchMethod=t.searchMethod;
+              item.track.extraFailed=t.extraFailed;
+              item.track.reduced=t.reduced;
+            }
             process(item,kept);
           }
           consecutive=0;
         }catch(e){
-          if(api.stopped||e.deferred)break;
+          if(api.stopped||api.quick||e.deferred)break;
           api.diag?.error(e,'search');
           for(const item of batch){
             item.state='error';item.failed=true;
@@ -160,8 +198,9 @@ class Engine {
     };
     await Promise.all(Array.from({length:Math.min(3,jobs.length)},worker));
     if(api.stopped)plan.stopped='Остановлено пользователем.';
-    if(changes||opts.fresh)flush();
+    if(changes)flush();
     plan.pending=rows.filter(r=>r.state==='pending').length;
+    plan.quick=!!(api.quick&&plan.pending);
     plan.incomplete=!!(plan.pending || plan.failures || plan.stopped);
     plan.elapsed=Date.now()-start;
     show('Обработано',true);

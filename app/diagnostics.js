@@ -68,8 +68,9 @@ const DiagnosticLog=(()=>{
   }
   function summary(plan){
     const result={};
-    for(const k of ['read','checked','pending','partial','skipped','failures','cached','partialCached','retained','recovered','elapsed'])
+    for(const k of ['read','checked','pending','partial','skipped','failures','cached','partialCached','retained','recovered','elapsed','byArtist','viaFallback','extraFailures','reduced'])
       result[k]=number(plan?.[k]);
+    result.quick=plan?.quick===true;
     result.cacheWriteFailed=plan?.noCache===true;
     return result;
   }
@@ -95,7 +96,7 @@ const DiagnosticLog=(()=>{
       this.lastCheckpoint=0;
     }
     configure(options){
-      for(const key of ['index','files','deep','prefer','automatic','fresh'])
+      for(const key of ['index','files','deep','prefer','automatic','fresh','quick'])
         if(typeof options[key]==='boolean')this.settings[key]=options[key];
     }
     attach(storage,uid){
@@ -151,6 +152,11 @@ const DiagnosticLog=(()=>{
       this.catalogs[provider(source)]={entries:number(count),elapsedMs:number(ms),status:e?reason(e):'ok'};
       if(e)this.error(e,'catalog');
     }
+    attempt(extra,gap){
+      const c=this.candidates;
+      amount(c,extra?'supplementalRequests':'primaryRequests');
+      c.maxGapMs=Math.max(c.maxGapMs||0,number(gap));
+    }
     search(total,kept,partial=false){
       const c=this.candidates;c.queries++;c.returned+=number(total);c.matched+=number(kept);
       if(partial){amount(c,'untimed');amount(c,'reviewCandidates',number(kept));}
@@ -192,7 +198,7 @@ const DiagnosticLog=(()=>{
       const browser=Number(/(?:Edg|Chrome)\/(\d+)/.exec(globalThis.navigator?.userAgent||'')?.[1]);
       const build=done?{changed:number(done.changed),files:number(done.files),problems:number(done.problems),
         fallback:number(done.fallback),reused:done.reused===true}:null;
-      return {schema:1,app:'Reprise',version:'0.4.1',browserMajor:number(browser),phase:this.phase,state:this.state,
+      return {schema:1,app:'Reprise',version:'0.4.2',browserMajor:number(browser),phase:this.phase,state:this.state,
         elapsedMs:number(now-this.start),phaseMs:elapsed,settings:this.settings,scan:summary(plan),rows,build,
         requests:this.requests,retries:this.retries,pauseSeconds:this.pauseSeconds,rateLimits:this.rateLimits,
         search:this.candidates,catalogs:this.catalogs,audio:this.audio,errors:this.errors,recent:this.events,

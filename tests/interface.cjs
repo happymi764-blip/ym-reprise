@@ -283,6 +283,30 @@ const fs=require('fs'),assert=require('assert/strict');
     assert.equal(repeat.requests.detail,undefined);
     assert.equal(repeat.requests.search,undefined);
     assert.equal(repeat.rows.choices.keep,4);
+    holdSearch=new Promise(resolve=>{release=resolve;});
+    await page.click('#fresh');
+    await page.waitForFunction(()=>document.querySelector('#stop').hidden===false &&
+      document.querySelector('#total').textContent==='0 / 4');
+    await page.click('#quick');
+    release();
+    await page.waitForFunction(()=>!document.querySelector('#scan').disabled);
+    const quick=await exportLog();
+    assert.equal(quick.scan.quick,true);
+    assert(quick.scan.pending>0);
+    assert.equal(quick.scan.failures,0);
+    assert.match(await page.textContent('#message'),/Продолжить проверку/);
+    await page.setViewportSize({width:820,height:610});
+    await page.check('#deep');
+    await page.click('#quick');
+    await page.waitForFunction(()=>!document.querySelector('#scan').disabled);
+    const fast=await exportLog();
+    assert.equal(fast.settings.quick,true);
+    assert.equal(fast.requests.search,undefined);
+    assert.equal(fast.requests.detail,undefined);
+    assert.equal(fast.scan.pending,4);
+    await page.click('#scan');
+    await page.waitForFunction(()=>!document.querySelector('#scan').disabled);
+    assert.equal((await exportLog()).scan.pending,0);
     for(const log of reports){
       assert.doesNotMatch(JSON.stringify(log),/25168291|Город|Слушатель|Контур|Письма|00000000-|tone.mp3|Станция|https?:|Мне нравится|users\//);
     }
