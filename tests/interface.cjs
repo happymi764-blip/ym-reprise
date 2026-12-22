@@ -11,7 +11,13 @@ const fs=require('fs'),assert=require('assert/strict');
   const browser=await chromium.launch({executablePath:process.env.REPRISE_CHROMIUM || undefined});
   try {
     const page=await browser.newPage({viewport:{width:1090,height:760}});
-    const errs=[],calls=[];
+    const errs=[],calls=[],reports=[];
+    let cancelSave=false,holdSearch;
+    const exportLog=async()=>{
+      await page.click('#saveLog');
+      await page.waitForFunction(()=>!document.querySelector('#saveLog').disabled);
+      return reports.at(-1);
+    };
     const uid='654';
     const user={uid,displayName:'Слушатель'};
     const track=(id,title,artist,other={})=>({id,title,artists:[{id:33,name:artist}],durationMs:2000,albums:[{id:115,title:'Новая запись'}],...other});
@@ -42,7 +48,11 @@ const fs=require('fs'),assert=require('assert/strict');
       }
       return route.abort();
     });
-    await page.exposeFunction('mock',async({op,q,id,base64,offset,length})=>{
+    await page.exposeFunction('mock',async({op,q,id,base64,offset,length,report})=>{
+      if(op==='saveLog'){
+        reports.push(JSON.parse(report));
+        return {id,saved:!cancelSave};
+      }
       const result=data=>({id,reply:{status:200,data}});
       if(op==='login'||op==='open')return {id};
       if(op==='discard'){payload=Buffer.alloc(0);return {id};}
@@ -71,6 +81,7 @@ const fs=require('fs'),assert=require('assert/strict');
         list.tracks.splice(diff.at,0,...diff.tracks);list.revision++;return result(list);
       }
       if(p.startsWith('/users/'))return result(playlists[parts[4]]);
+      if(p==='/search'&&holdSearch)await holdSearch;
       if(p==='/search' && throttle && url.searchParams.get('text').includes('Письма')){
         throttle=false;return {id,reply:{status:429,retryAfter:200}};
       }
@@ -91,6 +102,10 @@ const fs=require('fs'),assert=require('assert/strict');
     page.setDefaultTimeout(8000);
     await page.waitForFunction(()=>document.querySelector('#message').textContent.includes('нужен вход'));
     await page.screenshot({path:path.join(tmp,'start.png')});
+    cancelSave=true;
+    assert.equal((await exportLog()).requests.auth.statuses[401],1);
+    assert.match(await page.textContent('#notice'),/отменено/);
+    cancelSave=false;
     const flac=fs.readFileSync(path.join(tmp,'tone.flac')).toString('base64');
     const checks=await page.evaluate(async raw=>{
       const blob=new Blob([Uint8Array.from(atob(raw),v=>v.charCodeAt(0))]);
@@ -131,6 +146,34 @@ const fs=require('fs'),assert=require('assert/strict');
     await page.selectOption('#filter','unmatched');assert.equal(await page.locator('.row').count(),1);
     await page.selectOption('#filter','all');
     assert.equal(calls.filter(p=>p.startsWith('search?')).length,4);
+    const startReport=await exportLog();
+    assert.equal(startReport.scan.checked,4);
+    assert.equal(Object.keys(startReport.catalogs).length,9);
+    assert.equal(startReport.search.queries,4);
+    assert.equal(startReport.rows.reasons.filesDisabled,1);
+    assert.equal(startReport.rows.reasons.ambiguous,1);
+    assert.equal(startReport.rows.reasons.noMatch,1);
+    await page.locator('.mark').first().click();
+    assert.equal(await page.isChecked('#includeIds'),false);
+    await page.click('#confirmMark');
+    await page.selectOption('#filter','marked');
+    assert.equal(await page.locator('.row').count(),1);
+    const anon=await exportLog();
+    assert.equal(anon.marked[0].problem,'censored');
+    assert.equal('originalId' in anon.marked[0],false);
+    assert.equal('editionId' in anon.marked[0],false);
+    await page.click('.mark');
+    await page.check('#includeIds');
+    await page.selectOption('#problem','wrong');
+    await page.click('#confirmMark');
+    const shared=await exportLog();
+    assert.equal(shared.marked[0].originalId,'3');
+    assert.equal(shared.marked[0].editionId,'8');
+    assert.equal(shared.marked[0].problem,'wrong');
+    await page.click('.mark');
+    await page.click('#unmark');
+    assert.equal((await exportLog()).marked.length,0);
+    await page.selectOption('#filter','all');
     await page.check('#files');
     assert.equal(await page.textContent('#selected'),'2');
     await page.click('#scan');
@@ -142,16 +185,31 @@ const fs=require('fs'),assert=require('assert/strict');
     assert.deepEqual(playlists[1002].tracks.map(t=>t.id),['8',key,'4','6']);
     await page.screenshot({path:path.join(tmp,'done.png')});
     if(process.env.REPRISE_SCREENSHOT)fs.copyFileSync(path.join(tmp,'done.png'),process.env.REPRISE_SCREENSHOT);
+    const saved=await exportLog();
+    assert.equal(saved.build.changed,2);
+    assert.equal(saved.audio.FkCensorData.read.formats.mp3,1);
+    assert.equal(saved.audio.FkCensorData.upload.count,1);
+    assert.equal(saved.scan.cached,4);
+    assert.equal(saved.previous.checked,4);
+    assert.equal(saved.state,'ok');
     await page.check('#auto');
     await page.reload();
     await page.waitForSelector('#open');
     assert.equal(calls.filter(p=>p.endsWith('/create')).length,2);
     assert.match(await page.textContent('#message'),/уже актуальна/);
     assert.equal(playlists[3].revision,1);
+    const afterReload=await exportLog();
+    assert.equal(afterReload.previous.changed,2);
+    assert.equal(afterReload.audio.FkCensorData.reused.count,1);
     throttle=true;
     await page.click('#fresh');
     await page.waitForFunction(()=>!document.querySelector('#scan').disabled && document.querySelector('#scan').textContent.includes('Продолжить'));
     assert.equal(await page.textContent('#total'),'1 / 4');
+    const partial=await exportLog();
+    assert.equal(partial.state,'partial');
+    assert.equal(partial.rateLimits,1);
+    assert.equal(partial.requests.search.statuses[429],1);
+    assert.equal(partial.scan.pending+partial.scan.failures,3);
     await page.selectOption('#filter','issues');
     assert.equal(await page.locator('.row').count(),3);
     await page.click('#scan');
@@ -176,6 +234,25 @@ const fs=require('fs'),assert=require('assert/strict');
     await (await picker).setFiles(path.join(tmp,'tone.mp3'));
     await page.waitForFunction(()=>document.querySelector('.row:last-child select')?.value==='local');
     assert.equal(await page.isChecked('#auto'),false);
+    const withFile=await exportLog();
+    assert.equal(withFile.previous.rateLimits,1);
+    assert.equal(withFile.rows.choices.local,1);
+    let release;
+    holdSearch=new Promise(resolve=>{release=resolve;});
+    await page.click('#fresh');
+    await page.waitForFunction(()=>document.querySelector('#stop').hidden===false &&
+      document.querySelector('#total').textContent==='0 / 4');
+    const live=await exportLog();
+    assert.equal(live.state,'running');
+    assert.equal(live.phase,'search');
+    assert.equal(live.scan.pending,4);
+    await page.click('#stop');
+    release();
+    await page.waitForFunction(()=>!document.querySelector('#scan').disabled);
+    assert.equal((await exportLog()).state,'stopped');
+    for(const log of reports){
+      assert.doesNotMatch(JSON.stringify(log),/25168291|Город|Слушатель|Контур|Письма|00000000-|tone.mp3|Станция|https?:|Мне нравится|users\//);
+    }
     assert.deepEqual(errs,[]);
     console.log('UI passed. Requests:',calls.length,'playlist ids:',Object.keys(playlists));
   }finally{await browser.close();fs.rmSync(tmp,{recursive:true,force:true});}

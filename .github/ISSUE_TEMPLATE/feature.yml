@@ -1,0 +1,23 @@
+name: Предложить улучшение
+description: Новая функция или улучшение работы программы
+title: "[Идея] "
+body:
+  - type: markdown
+    attributes:
+      value: Не прикладывай приватные данные, музыку, логи и секреты.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Какую задачу нужно решить?
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Как должен выглядеть результат?
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: Как проверить результат на вымышленном примере?

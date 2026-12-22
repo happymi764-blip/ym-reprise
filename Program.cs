@@ -13,7 +13,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
-[assembly: System.Reflection.AssemblyVersion("0.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.4.0.0")]
 [assembly: System.Reflection.AssemblyTitle("Reprise")]
 
 internal static class Program {
@@ -136,6 +136,26 @@ internal sealed class RepriseWindow : Form {
         if(verb=="GET")return Regex.IsMatch(path,@"\A(?:account/status|artists/\d+/tracks\?page=[0-7]&page-size=100|tracks/\d+/full-info|albums/\d+/with-tracks|users/\d+/likes/tracks|users/\d+/playlists/(?:list|\d+\?richTracks=(?:true|false)&_t=\d+)|tracks\?track-ids=[0-9a-fA-F,\-]+|search\?text=[a-zA-Z0-9_.%*+\-]*&type=(?:track|album)&page=[01]&nocorrect=true)\z");
         return verb=="POST" && Regex.IsMatch(path,@"\A(?:tracks|users/\d+/playlists/(?:create|\d{4,}/change-relative)|loader/upload-url\?uid=\d+&playlist-id=\d+%3A\d{4,}&path=[a-zA-Z0-9_.%*+\-]+|ugc/tracks/[a-fA-F0-9\-]{36}/change)\z");
     }
+    bool savingReport;
+    // A WebView event handler must return before opening a modal Windows dialog.
+    void SaveReport(int id,string report) {
+        try {
+            using(var picker=new SaveFileDialog {
+                FileName="Reprise-log-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".json",
+                Filter="Отчёт Reprise (*.json)|*.json",DefaultExt="json",
+                Title="Сохранить диагностический лог Reprise",RestoreDirectory=true,
+                AddExtension=true,OverwritePrompt=true,CheckPathExists=true
+            }) {
+                if(picker.ShowDialog(this)!=DialogResult.OK){Reply(new{id,saved=false});return;}
+                if(!String.Equals(Path.GetExtension(picker.FileName),".json",StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException();
+                File.WriteAllText(picker.FileName,report,new UTF8Encoding(false));
+                Reply(new{id,saved=true});
+            }
+        } catch(Exception) {
+            Reply(new{id,error="Не удалось сохранить лог. Выбери папку с правом записи и расширение .json."});
+        } finally {savingReport=false;}
+    }
     async void ReceiveUi(object sender,CoreWebView2WebMessageReceivedEventArgs e) {
         if(e.Source!=Local || ui.CoreWebView2.Source!=Local)return;
         int id=0;
@@ -144,6 +164,14 @@ internal sealed class RepriseWindow : Form {
             id=(int)msg["id"];
             var op=(string)msg["op"];
             switch(op) {
+                case "saveLog":
+                    var report=(string)msg["report"];
+                    if(savingReport || report.Length>1024*1024)throw new InvalidDataException();
+                    var doc=json.Deserialize<Dictionary<string,object>>(report);
+                    if((int)doc["schema"]!=1 || (string)doc["app"]!="Reprise")throw new InvalidDataException();
+                    savingReport=true;
+                    BeginInvoke(new Action(()=>SaveReport(id,report)));
+                    break;
                 case "login":
                     ShowSite(ready?null:Music); Reply(new{id});break;
                 case "open":

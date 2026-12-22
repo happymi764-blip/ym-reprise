@@ -6,7 +6,8 @@ header,.logo,.tools,footer,#pager{display:flex;align-items:center;gap:14px}
 header{height:74px;border-bottom:1px solid var(--line);padding:0 30px}
 .logo{font-size:25px;font-weight:700;letter-spacing:-1px;gap:10px}
 header>.muted{padding-left:18px;border-left:1px solid #4c4d50;margin-left:8px}
-#login{margin-left:auto;max-width:40%;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+#saveLog{margin-left:auto;white-space:nowrap}
+#login{max-width:40%;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 button,input,select{font:inherit;color:inherit;outline-offset:4px;accent-color:var(--accent)}
 button,select,input[type=search]{border-radius:10px;background:#26282b;border:1px solid #383a3e;min-height:39px;padding:8px 14px}
 button,select,input[type=checkbox]{cursor:pointer}
@@ -73,3 +74,17 @@ footer small{max-width:470px}
 .row .why{overflow-wrap:anywhere}
 #rows{overflow-anchor:none}
 #status{flex-shrink:0}
+
+@media(max-width:880px){header>.muted{display:none}}
+.version{display:grid;gap:5px;justify-items:end;min-width:0}
+.mark{font-size:12px;font-weight:500;padding:3px 2px;min-height:24px;background:transparent;border:0;color:var(--muted)}
+.mark:hover:not(:disabled){text-decoration:underline;color:var(--ink)}
+.mark.active{color:var(--accent)}
+dialog{max-width:445px;color:var(--ink);background:#1e2023;border:1px solid #41454b;border-radius:18px;padding:25px}
+dialog::backdrop{background:#000a}
+#markSong{overflow-wrap:anywhere;margin:-4px 0 18px}
+#problem{width:100%;margin-bottom:10px}
+.actions{display:flex;gap:10px;justify-content:flex-end;margin-top:24px}
+#unmark{margin-right:auto}
+#notice{pointer-events:none;position:fixed;right:24px;top:78px;max-width:375px;padding:15px 19px;background:#293129;color:var(--ink);border:1px solid #55714a;border-radius:12px;box-shadow:0 4px 28px #0008;z-index:10}
+#notice.bad{border-color:#b16754;background:#3d2a26}

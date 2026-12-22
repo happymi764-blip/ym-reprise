@@ -87,13 +87,20 @@ const Catalog=(()=>{
     const set=index.get(String(id));return Array.isArray(set)?set:set?[set]:[];
   };
   const similar=(index,t)=>index.byName?.get(RepriseKey(t))||[];
-  async function load(read) {
+  async function load(read,diag) {
     const failed=[], groups=[];
     // Parallelism is limited to keep startup light and results deterministic.
     for(let i=0;i<sources.length;i+=3){
       const chunk=await Promise.all(sources.slice(i,i+3).map(async(spec,k)=>{
-        try {return parse(await read(spec.url),i+k);}
-        catch{failed.push(spec.label);return [];}
+        const start=Date.now();
+        try {
+          const data=parse(await read(spec.url),i+k);
+          diag?.catalog(spec.label,data.length,Date.now()-start);
+          return data;
+        }catch(e){
+          diag?.catalog(spec.label,0,Date.now()-start,e);
+          failed.push(spec.label);return [];
+        }
       }));
       groups.push(...chunk);
     }

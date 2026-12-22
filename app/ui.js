@@ -3,6 +3,52 @@ const $=key=>document.getElementById(key);
 let api,engine,plan,done,account=false,busy=false,page=0,initialized=false,warning='';
 const options=()=>({index:$('index').checked,files:$('files').checked,prefer:$('prefer').checked,deep:$('deep').checked});
 const config=()=>({v:3,kind:$('src').value,...options()});
+let diag=new DiagnosticLog(),markRow,noticeTimer;
+function notice(text,bad=false){
+  const box=$('notice');
+  box.hidden=false;box.textContent=text;box.className=bad?'bad':'';
+  clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>{box.hidden=true;},5500);
+}
+function finishLog(state){
+  diag.stop(state);
+  diag.checkpoint(plan,done,true);
+}
+function openMark(r){
+  markRow=r;
+  $('markSong').textContent=[R.artist(r.track),r.track.title].filter(Boolean).join(' — ');
+  $('problem').value=r.feedback?.problem||'censored';
+  $('idOption').hidden=!Catalog.plausible(r.old.id);
+  $('includeIds').checked=!!r.feedback?.ids;
+  $('unmark').hidden=!r.feedback;
+  $('confirmMark').textContent=r.feedback?'Обновить':'Добавить в лог';
+  $('markDialog').showModal();
+}
+$('cancelMark').onclick=()=>$('markDialog').close();
+$('unmark').onclick=()=>{
+  delete markRow.feedback;
+  $('markDialog').close();renderRows();notice('Отметка убрана из текущего лога.');
+};
+$('confirmMark').onclick=()=>{
+  if(!markRow.feedback&&plan.rows.filter(r=>r.feedback).length>=200){
+    $('markDialog').close();notice('В логе уже 200 отметок. Сохрани его перед новой проверкой.',true);return;
+  }
+  markRow.feedback={problem:$('problem').value,ids:!$('idOption').hidden&&$('includeIds').checked};
+  $('markDialog').close();renderRows();
+  notice('Отметка добавлена. Нажми «Сохранить лог» до следующей проверки.');
+};
+$('saveLog').onclick=async()=>{
+  $('saveLog').disabled=true;
+  try{
+    const report=JSON.stringify(diag.report(plan,done),null,2);
+    const result=await native('saveLog',{report},300000);
+    notice(result.saved?'Лог сохранён. JSON можно прикрепить в личном чате. Ничего не отправлено.':'Сохранение отменено.');
+  }catch(e){
+    diag.error(e,'export');notice('Не удалось сохранить лог. Выбери другую папку и оставь расширение .json.',true);
+  }finally{$('saveLog').disabled=false;}
+};
+window.addEventListener('error',e=>diag.error(e.error,'runtime',e.lineno));
+window.addEventListener('unhandledrejection',e=>diag.error(e.reason,'promise'));
+window.addEventListener('pagehide',()=>{if(account&&busy)diag.checkpoint(plan,done,true);});
 const initialNote=$('note').textContent;
 function info(txt,style='',p) {
   $('status').className='status '+style;
@@ -10,8 +56,8 @@ function info(txt,style='',p) {
   const meter=$('meter');meter.hidden=p===undefined;
   if(typeof p==='number')meter.value=p;else meter.removeAttribute('value');
 }
-function progress(text,n,total){info(text+(total>1?'  ·  '+n+' / '+total:''),'',total>1?n/total:null);}
-function error(e){info(e.message||'Не удалось завершить операцию.','bad');}
+function progress(text,n,total){diag.checkpoint(plan,done);info(text+(total>1?'  ·  '+n+' / '+total:''),'',total>1?n/total:null);}
+function error(e){diag.error(e);if(busy)finishLog(api.stopped?'stopped':'error');info(e.message||'Не удалось завершить операцию.','bad');}
 function refresh() {
   const found=done?.changed??(plan?.rows.filter(r=>r.choice!=='keep').length||0);
   $('selected').textContent=found;
@@ -31,7 +77,7 @@ function refresh() {
   $('auto').disabled=busy || (!done || !!done.problems || !!warning || !!plan?.incomplete) && !$('auto').checked;
   $('autoHelp').textContent=$('auto').checked?'При открытии Reprise создаст копию, если результат изменился. Используются автоматические совпадения.':
     done?'При открытии будут применяться автоматические совпадения для этого источника.':'Станет доступно после первой сборки. Работает с выбранным плейлистом.';
-  document.querySelectorAll('.row select').forEach(x=>x.disabled=busy);
+  document.querySelectorAll('.row select,.row .mark').forEach(x=>x.disabled=busy);
 }
 function clearView() {
   plan=null;done=null;page=0;warning='';
@@ -56,7 +102,7 @@ function renderRows() {
   if(!plan)return;
   const term=$('find').value.toLowerCase().trim(), filter=$('filter').value;
   const visible=r=>({
-    all:true,used:r.choice!=='keep',hits:r.files.length||r.hits.length,
+    all:true,marked:!!r.feedback,used:r.choice!=='keep',hits:r.files.length||r.hits.length,
     suggested:r.suggested&&!r.manual,issues:r.state!=='checked'||r.failed,unmatched:r.state==='checked'&&!r.files.length&&!r.hits.length
   })[filter];
   const rows=plan.rows.filter(r=>visible(r)
@@ -108,14 +154,14 @@ function renderRows() {
           if(!local||busy||!plan?.rows.includes(r))return;
           if(local.size<256||local.size>MAX_AUDIO){info('Размер файла должен быть от 256 байт до 96 МиБ.','bad');return;}
           r.local={key:'local/'+crypto.randomUUID(),ref:r.old.id,source:'С компьютера',local,format:'auto'};
-          r.choice='local';r.manual=true;r.note='Файл отправится в Яндекс при сборке.';
+          r.fallbackId=null;r.provider='';r.choice='local';r.manual=true;r.note='Файл отправится в Яндекс при сборке.';
           done=null;disableAuto();summary();
           info('Для загрузки личного файла нажми «Собрать копию».');
         };
         input.click();return;
       }
       if(r.choice==='local')r.note='';
-      r.choice=menu.value;r.manual=true;done=null;
+      r.fallbackId=null;r.provider='';r.choice=menu.value;r.manual=true;done=null;
       $('open').hidden=true;
       $('kicker').textContent='ПРОВЕРКА ВЕРСИЙ';
       $('title').textContent=plan.name;
@@ -127,7 +173,11 @@ function renderRows() {
       renderRows();
       refresh();
     };
-    line.append(left,menu);container.append(line);
+    const actions=el('div','','version');
+    const mark=el('button',r.feedback?'✓ В логе':'Отметить проблему',r.feedback?'mark active':'mark');
+    mark.disabled=busy;mark.onclick=()=>openMark(r);
+    mark.setAttribute('aria-label',mark.textContent+' · '+title.textContent);
+    actions.append(menu,mark);line.append(left,actions);container.append(line);
   }
 }
 function counts(){
@@ -163,19 +213,20 @@ function disableAuto(){
   if(account)engine.put('auto',null);
 }
 function changed(event) {
+  diag.configure(options());
   if((event?.target===$('files')||event?.target===$('prefer')) && plan && !busy){
     disableAuto();done=null;
     engine.put('last',config());
     for(const r of plan.rows){
       if(r.manual && !r.choice.startsWith('file'))continue;
       if(r.manual && options().files)continue;
-      r.manual=false;
+      r.fallbackId=null;r.provider='';r.manual=false;
       R.choose(r,options().files,options().prefer);
     }
     summary();showResult();return;
   }
   if(!$('index').checked)$('files').checked=false;
-  disableAuto();clearView();
+  disableAuto();clearView();diag.reset('idle',options());
   if(account) {
     engine.put('last',config());
     info('Настройки изменены. Проверь плейлист ещё раз.');
@@ -186,18 +237,23 @@ async function scan(auto=false,fresh=false) {
   if(busy||!account)return;
   busy=true;api.stopped=false;
   clearView();refresh();
+  diag.reset('authorize',{...options(),fresh,automatic:auto});
+  diag.checkpoint(plan,done,true);
   try {
     engine.put('last',config());
     await api.auth();
     let index=new Map();
     if(options().index){
       progress('Загружаю каталоги сообщества',0,1);
-      index=await loadIndex();
+      diag.stage('catalog');
+      index=await loadIndex(diag);
       if(index.failed.length)warning='Недоступны каталоги '+index.failed.join(', ')+'. ';
     }
     api.check();
-    const onUpdate=partial=>{plan=partial;summary();};
+    diag.stage('metadata');
+    const onUpdate=partial=>{plan=partial;diag.checkpoint(plan,done);summary();};
     plan=await engine.analyze($('src').value,index,{...options(),fresh,onUpdate});
+    finishLog(api.stopped?'stopped':plan.incomplete||warning||plan.partial?'partial':'ok');
     summary();showResult();
     if(auto&&!plan.incomplete&&!warning&&plan.rows.some(r=>r.choice!=='keep')) await save();
   }catch(e){error(e);}
@@ -212,8 +268,9 @@ function showResult(){
   info(warning+label,warning||plan.incomplete?'bad':found?'good':'');
 }
 async function save() {
+  diag.stage('build');diag.checkpoint(plan,null,true);
   const result=await engine.build(plan);
-  done=result;renderRows();
+  done=result;finishLog(result.problems||plan.incomplete||warning||plan.partial?'partial':'ok');renderRows();
   $('kicker').textContent='ПРИВАТНЫЙ ПЛЕЙЛИСТ';
   $('title').textContent=result.pl.title;
   $('sub').textContent='На телефоне открой «Коллекция» → «Плейлисты» под тем же Яндекс ID.';
@@ -232,11 +289,13 @@ async function build() {
 }
 async function connect(onLaunch=false) {
   if(busy)return;
-  busy=true;account=false;api=new MusicApi();engine=new Engine(api,localStorage,getAudio,progress);
+  busy=true;account=false;diag=new DiagnosticLog();diag.reset('login');
+  api=new MusicApi();api.diag=diag;engine=new Engine(api,localStorage,getAudio,progress);
   clearView();refresh();info('Проверяю вход в Яндекс Музыку…','',null);
   let automatic=false,check=false;
   try{
     const who=await api.auth();
+    diag.attach(localStorage,api.uid);
     const lists=await api.list();
     if(!Array.isArray(lists))throw Error('Не удалось прочитать список плейлистов.');
     const folder=String(engine.get('folder'));
@@ -257,11 +316,11 @@ async function connect(onLaunch=false) {
     const auto=engine.get('auto');
     automatic=!!auto && JSON.stringify(auto)===JSON.stringify(config());
     $('auto').checked=automatic;
-    check=onLaunch||!last;
+    check=onLaunch||!last;diag.configure(options());diag.stop('ok');
     info('Яндекс Музыка подключена. Выбери плейлист и запусти поиск.','good');
   }catch(e){
     $('login').textContent='Войти в Яндекс Музыку';$('auto').checked=false;
-    if(e.status===401)info('Для чтения плейлистов нужен вход через Яндекс.');
+    if(e.status===401){diag.error(e);diag.stop('error');info('Для чтения плейлистов нужен вход через Яндекс.');}
     else error(e);
   }finally{busy=false;initialized=true;refresh();}
   if(account&&check)await scan(automatic && onLaunch);

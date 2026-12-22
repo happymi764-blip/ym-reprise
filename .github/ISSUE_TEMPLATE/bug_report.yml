@@ -1,0 +1,49 @@
+name: Сообщить об ошибке
+description: Поиск, загрузка аудио, сборка или запуск Reprise
+title: "[Ошибка] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Это публичная страница. Не загружай лог, личный плейлист, скриншот с именем, пароль, токен, cookie, музыку или папку профиля. Достаточно общих цифр и шагов.
+  - type: input
+    id: version
+    attributes:
+      label: Версия Reprise и Windows
+      placeholder: Reprise 0.4.0 beta 1, Windows 11 x64
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: На каком этапе возникла проблема?
+      options:
+        - Запуск или вход
+        - Чтение плейлиста и данные треков
+        - Поиск, кэш и скорость
+        - Автовыбор или осталась цензура
+        - Аудио и форматы
+        - Сборка и порядок
+        - Экспорт лога
+        - Другое
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги и включённые настройки
+      placeholder: Какие галочки включены, на что нажимал, повторяется ли без кэша?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Чего ожидал и что произошло?
+    validations:
+      required: true
+  - type: textarea
+    id: counters
+    attributes:
+      label: Обезличенные счётчики, если известны
+      description: Перепиши только числа из scan и rateLimits или код ошибки. Не вставляй JSON целиком.
+      placeholder: Прочитано 992, проверено 206, в очереди 785, ошибок 1, ограничений 1.

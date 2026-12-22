@@ -9,6 +9,7 @@
 <script defer src="catalog.js"></script>
 <script defer src="core.js"></script>
 <script defer src="audio.js"></script>
+<script defer src="diagnostics.js"></script>
 <script defer src="api.js"></script>
 <script defer src="engine.js"></script>
 <script defer src="ui.js"></script>
@@ -16,7 +17,8 @@
 <body>
 <header>
   <div class="logo"><svg width="39" height="39" viewBox="0 0 40 40" aria-hidden="true"><rect x="0" y="0" width="40" height="40" rx="12" fill="#c5f578"/><path d="M8 18v5m6-11v16m6-20v24m6-19v14m6-10v6" stroke="#19211b" stroke-linecap="round" stroke-width="3"/></svg>Reprise</div>
-  <span class="muted">Яндекс Музыка · 0.3 β</span>
+  <span class="muted">Яндекс Музыка · 0.4 β</span>
+  <button id="saveLog" title="Локальный JSON с техническими данными и твоими отметками. Отправки нет.">Сохранить лог</button>
   <button id="login">Войти в Яндекс Музыку</button>
 </header>
 <main>
@@ -54,7 +56,7 @@
     <div class="results" id="results" hidden>
       <div class="tools">
         <input id="find" type="search" placeholder="Поиск по названию или артисту" aria-label="Поиск по названию или артисту">
-        <select id="filter" aria-label="Показать треки"><option value="all">Все треки</option><option value="hits">С вариантами</option><option value="used">Выбранные</option><option value="suggested">Автоподбор</option><option value="issues">Не проверены / ошибки</option><option value="unmatched">Без вариантов</option></select>
+        <select id="filter" aria-label="Показать треки"><option value="all">Все треки</option><option value="hits">С вариантами</option><option value="used">Выбранные</option><option value="suggested">Автоподбор</option><option value="issues">Не проверены / ошибки</option><option value="unmatched">Без вариантов</option><option value="marked">Отмеченные для лога</option></select>
       </div>
       <div id="rows"></div>
       <div id="pager" hidden><button id="prev">Назад</button><span id="page"></span><button id="next">Дальше</button></div>
@@ -67,4 +69,19 @@
     </footer>
   </section>
 </main>
+<div id="notice" role="status" hidden></div>
+<dialog id="markDialog" aria-labelledby="markTitle">
+  <h2 id="markTitle">Отметить проблему</h2>
+  <p id="markSong"></p>
+  <label for="problem" class="field">Что случилось с треком?</label>
+  <select id="problem">
+    <option value="censored">Осталась цензура</option>
+    <option value="wrong">Выбрана другая песня или версия</option>
+    <option value="missing">Замена не найдена</option>
+    <option value="playback">Не воспроизводится</option>
+  </select>
+  <label class="opt" id="idOption"><input type="checkbox" id="includeIds"><span>Добавить ID трека и выбранного издания Яндекса<small>По номерам можно узнать названия. Личные файлы и ID загрузок не включаются.</small></span></label>
+  <small>Отметка останется до следующей проверки. Сохрани лог, чтобы передать её вместе с отчётом. Автоматической отправки нет.</small>
+  <div class="actions"><button id="unmark">Убрать</button><button id="cancelMark">Отмена</button><button class="primary" id="confirmMark">Добавить в лог</button></div>
+</dialog>
 </body></html>

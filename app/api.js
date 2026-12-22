@@ -43,9 +43,15 @@ class MusicApi {
   async call(path,method='GET',body=null,format='form') {
     this.check();
     const q={path,method,body,format};
-    let result=await this.send('music',{q});
+    const request=async()=>{
+      const start=Date.now();
+      let result;
+      try{result=await this.send('music',{q});return result;}
+      finally{this.diag?.http(path,result?.status,Date.now()-start);}
+    };
+    let result=await request();
     if (method==='GET' && (result.status===0 || result.status>=500)) {
-      await this.pause(1200);this.check();result=await this.send('music',{q});
+      await this.pause(1200);this.check();if(this.diag)this.diag.retries++;result=await request();
     }
     if (!(result.status>=200 && result.status<300)) throw Object.assign(httpError(result.status),{retryAfter:result.retryAfter});
     const d=result.data;
@@ -118,7 +124,7 @@ class MusicApi {
     show();
     const optional=async fn=>{
       try{return await fn();}
-      catch(e){this.check();if([401,403,429].includes(e.status))throw e;return null;}
+      catch(e){this.check();if([401,403,429].includes(e.status))throw e;this.diag?.error(e,'metadata');return null;}
     };
     // The compact playlist and the track endpoint sometimes omit different fields.
     for(let i=0;i<initial.length;i+=80){
@@ -221,6 +227,7 @@ class MusicApi {
   }
   async throttle(seconds,notice){
     if(!this.cooling){
+      if(this.diag)this.diag.pauseSeconds+=seconds;
       this.spacing=Math.min(1400,this.spacing*2);
       this.cooling=(async()=>{
         for(let s=seconds;s>0;s--){this.check();notice(s);await this.pause(1000);}
@@ -423,8 +430,8 @@ async function readCatalogMetadata(){
   }
   return items;
 }
-async function loadIndex(){
-  return ProviderList.load(async url=>JSON.parse(await (await bounded(url,8*1024*1024)).text()));
+async function loadIndex(diag){
+  return ProviderList.load(async url=>JSON.parse(await (await bounded(url,8*1024*1024)).text()),diag);
 }
 function toBase64(blob) {
   return new Promise((resolve,reject)=>{
@@ -440,6 +447,7 @@ async function checkAudio(blob,row) {
   if(blob.size>MAX_AUDIO||blob.size<256)throw Error('Недопустимый размер файла.');
   const buf=new Uint8Array(await blob.slice(0,12).arrayBuffer());
   let kind=RepriseAudio.type(buf);
+  row.detectedFormat=kind||'unknown';
   if(!kind)throw Error('Формат источника не распознан. Файл не загружен.');
   if(!['flac','mp3'].includes(kind)){
     blob=await RepriseAudio.convert(blob,kind,expected);kind='flac';

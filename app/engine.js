@@ -12,6 +12,7 @@ class Engine {
     const start=Date.now();
     api.resetQueue?.();
     const pl=await api.source(src,this.progress,index);
+    api.diag?.stage('search');
     const rows=(pl.tracks||[]).map(item=>C.row(item,index));
     if(!rows.length)throw Error('В этом плейлисте нет треков.');
     const plan={src:String(src),name:String(src)==='3'?'Мне нравится':pl.title,rows,
@@ -96,6 +97,7 @@ class Engine {
           const hits=await api.search(t,opts.deep,s=>show('Пауза Яндекса · '+s+' с',true),opts.files&&r.exact>0);
           if(!Array.isArray(hits))throw Error('Некорректный результат поиска');
           const kept=hits.filter(h=>C.sameSong(t,h)).map(compact);
+          api.diag?.search(hits.length,kept.length);
           if(!C.missing(t).length&&!t.extraFailed){
             cache.set(k,{time:Date.now(),hits:kept});
             if(++changes%40===0)flush();
@@ -109,6 +111,7 @@ class Engine {
           consecutive=0;
         }catch(e){
           if(api.stopped||e.deferred)break;
+          api.diag?.error(e,'search');
           for(const item of batch){
             item.state='error';item.failed=true;
             item.note='Ошибка поиска'+(e.status?' · HTTP '+e.status:'')+'. Можно продолжить проверку.';
@@ -145,7 +148,7 @@ class Engine {
     const need=new Map();
     for(const r of rows){
       if(r.fileError){r.failed=r.state==='error';r.note=r.beforeError;r.fileError=false;}
-      r.provider='';
+      r.provider='';r.fallbackId=null;
       const file=C.selected(r).file;
       if(file && !need.has(file.key))need.set(file.key,{r,file});
     }
@@ -162,14 +165,22 @@ class Engine {
       const pool=r.choice==='file' ? (r.exact?r.files.slice(0,r.exact):r.files) : [file];
       const reuse=pool.find(f=>known[f.key] && present.has(known[f.key]));
       if(reuse){
+        api.diag?.file(reuse.source,'reused',0);
         need.get(key).chosen=reuse;pendingFiles.set(key,known[reuse.key]);r.provider=reuse.source;continue;
       }
       let payload,chosen,reason;
       for(const f of pool){
         this.progress('Загрузка · '+f.source,count,need.size);
         api.check();
-        try{payload=await this.audio({...r,file:f});chosen=f;break;}
-        catch(e){reason=e.message||'Источник недоступен';}
+        const attempt={...r,file:f},start=Date.now();
+        try{
+          payload=await this.audio(attempt);chosen=f;
+          api.diag?.file(f.source,'read',Date.now()-start,attempt.detectedFormat);
+          break;
+        }catch(e){
+          api.diag?.file(f.source,'read',Date.now()-start,attempt.detectedFormat,e);
+          reason=e.message||'Источник недоступен';
+        }
       }
       api.check();
       if(!chosen){problems.set(key,'Файлы недоступны ('+pool.length+'). '+reason);continue;}
@@ -177,11 +188,14 @@ class Engine {
         folder=await api.create('Reprise · Файлы',src);
         this.put('folder',folder.kind);
       }
+      const uploadStart=Date.now();
       try {
         const id=await api.upload(folder.kind,{...r,file:chosen},payload);
+        api.diag?.file(chosen.source,'upload',Date.now()-uploadStart,payload.type==='audio/flac'?'flac':'mp3');
         known[chosen.key]=id;this.put('files',known);
         need.get(key).chosen=chosen;pendingFiles.set(key,id);r.provider=chosen.source;
       }catch(e){
+        api.diag?.file(chosen.source,'upload',Date.now()-uploadStart,'',e);
         api.check();
         if([401,403,429].includes(e.status))throw e;
         problems.set(key,'Не удалось подтвердить загрузку в Яндекс.');
@@ -197,18 +211,24 @@ class Engine {
         const t=tracks.get(id);
         if(!t||t.state==='processing'||t.available===false||t.availableForListening===false||!t.durationMs)continue;
         const {r,file}=need.get(key);
-        if(!C.fits(r,need.get(key).chosen||file,t.durationMs))problems.set(key,'Длительность после загрузки не совпала');
+        if(!C.fits(r,need.get(key).chosen||file,t.durationMs)){
+          api.diag?.file(r.provider,'duration',0);
+          problems.set(key,'Длительность после загрузки не совпала');
+        }
         else {
           if(!present.has(id)) {
             try{await api.tag(id,r.track);}
-            catch(e){api.check();if([401,403,429].includes(e.status))throw e;r.note='Теги файла оставлены как есть';}
+            catch(e){api.check();api.diag?.error(e,'tag');if([401,403,429].includes(e.status))throw e;r.note='Теги файла оставлены как есть';}
           }
           ready.set(key,{id});
         }
         pendingFiles.delete(key);
       }
     }
-    for(const [key] of pendingFiles)problems.set(key,'Яндекс ещё не обработал файл');
+    for(const [key] of pendingFiles){
+      api.diag?.file(need.get(key).r.provider,'timeout',0);
+      problems.set(key,'Яндекс ещё не обработал файл');
+    }
     return {ready,problems};
   }
   async build(plan) {
@@ -220,7 +240,9 @@ class Engine {
       if(!C.same(before,C.refs(await api.playlist(src)))) throw Error('Исходный плейлист изменился. Запусти проверку снова.');
     };
     await checkSource();
+    api.diag?.stage('audio');
     const {ready,problems}=await this.filesFor(plan);
+    api.diag?.stage('publish');
     const providers=new Map(rows.filter(r=>r.provider).map(r=>[C.selected(r).file?.key,r.provider]));
     let fallback=0;
     const want=rows.map(r=>{
@@ -229,7 +251,7 @@ class Engine {
       if(problems.has(to.file.key)){
         r.beforeError=r.note;r.note=problems.get(to.file.key);r.failed=true;r.fileError=true;
         if(r.prefer&&!r.manual&&r.choice==='file'&&r.hits.length===1&&C.isExplicit(r.hits[0])){
-          r.note+=' Взято издание из Яндекса.';fallback++;return C.ref(r.hits[0]);
+          r.note+=' Взято издание из Яндекса.';fallback++;r.fallbackId=r.hits[0].id;return C.ref(r.hits[0]);
         }
       } else r.provider=providers.get(to.file.key)||r.provider;
       return ready.get(to.file.key)||r.old;
