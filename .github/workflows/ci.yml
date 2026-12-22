@@ -1,0 +1,43 @@
+name: Reprise checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Unit and privacy tests
+        run: node --test tests/*.test.js
+      - name: Compile Windows x64
+        run: dotnet build Reprise.csproj -c Release -p:EnableWindowsTargeting=true -o "$RUNNER_TEMP/reprise-build"
+      - name: Prepare offline UI fixtures
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          npm install --prefix "$RUNNER_TEMP/ui" --no-audit --no-fund --ignore-scripts --no-save playwright@1.56.1
+      - name: Browser, mock account and synthetic audio
+        run: |
+          export NODE_PATH="$RUNNER_TEMP/ui/node_modules"
+          export REPRISE_CHROMIUM="$(command -v google-chrome)"
+          test -x "$REPRISE_CHROMIUM"
+          node tests/interface.cjs
