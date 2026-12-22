@@ -51,6 +51,18 @@ const Reprise = (() => {
     const version=extract(t.version);
     return {title,guests,version:norm(strip('T - '+version))};
   }
+  function duration(raw){
+    // Reject placeholders such as "0". Do not guess the unit of a short unlabelled number.
+    for(const obj of [raw,raw?.metaData,raw?.metadata]){
+      if(!obj)continue;
+      for(const ms of [obj.durationMs,obj.duration_ms,obj.durationMillis,obj.durationMilliseconds,
+        obj.durationSec*1000,obj.durationSeconds*1000,obj.duration_sec*1000,
+        obj.duration>10000?obj.duration:0]){
+        if((typeof ms==='number'||typeof ms==='string')&&Number.isFinite(+ms)&&+ms>0)return Math.round(+ms);
+      }
+    }
+    return 0;
+  }
   function normalize(input,extra={}){
     const raw=input?.track||input||{},old=extra||{};
     const t={...old,...raw};
@@ -59,10 +71,8 @@ const Reprise = (() => {
     const pick=(...values)=>values.find(x=>typeof x==='string'&&x.trim())?.trim();
     t.title=pick(raw.title,raw.name,raw.trackTitle,meta.title,linked.title,old.title);
     if(!t.version&&old.version)t.version=old.version;
-    const seconds=Number(raw.durationSec||raw.durationSeconds);
-    const ms=Number(raw.durationMs||raw.duration_ms||raw.durationMillis||meta.durationMs||linked.durationMs||
-      (seconds?seconds*1000:0)||(raw.duration>10000?raw.duration:0)||old.durationMs);
-    t.durationMs=Number.isFinite(ms)&&ms>0?ms:0;
+    const wrapper=input?.track&&(!input.id||!raw.id||id(input.id)===id(raw.id))?input:null;
+    t.durationMs=duration(raw)||duration(wrapper)||duration(linked)||duration(old);
     if(!t.albums?.length&&old.albums?.length)t.albums=old.albums;
     let list=Array.isArray(raw.artists)?raw.artists:[];
     if(!list.length&&raw.artist)list=[raw.artist];
@@ -105,8 +115,12 @@ const Reprise = (() => {
       -Math.abs(t.durationMs-h.durationMs)/1000;
   }
   function sameSong(t,h) {
-    if(!t?.title || !h?.title || !Number.isFinite(+t.durationMs) || !(+t.durationMs>0) ||
-       !Number.isFinite(+h.durationMs) || !(+h.durationMs>0) || Math.abs(t.durationMs-h.durationMs)>3000)return false;
+    return !!t && !!h && Number.isFinite(+t.durationMs) && +t.durationMs>0 &&
+      Number.isFinite(+h.durationMs) && +h.durationMs>0 && Math.abs(t.durationMs-h.durationMs)<=3000 &&
+      sameCredits(t,h);
+  }
+  function sameCredits(t,h) {
+    if(!t?.title||!h?.title)return false;
     const a=credits(t),b=credits(h);
     if(!norm(a.title)||!equalTitle(t,h,a,b)||a.version!==b.version)return false;
     const ids=x=>Array.isArray(x.artists)?x.artists.map(a=>String(a?.id)).sort():[];
@@ -122,11 +136,28 @@ const Reprise = (() => {
     // A guest annotation may supply absent IDs, never override conflicting IDs.
     return equal || left.every(i=>right.includes(i)) || right.every(i=>left.includes(i));
   }
-  function alternative(t, hit) {
+  function playableAlternative(t,hit) {
     return pos(hit?.id) && id(t.id)!==id(hit.id) &&
       id(t.realId||t.id)!==id(hit.realId||hit.id) && hit.available!==false &&
       hit.availableForListening!==false && hit.type!=='podcast-episode' &&
-      !isClean(hit) && sameSong(t,hit);
+      !isClean(hit);
+  }
+  function alternative(t,hit){return playableAlternative(t,hit)&&sameSong(t,hit);}
+  // A duration-free match is useful for listening, never for automatic replacement.
+  function forReview(t,hit){
+    if(t.durationMs||!artist(t)||!playableAlternative(t,hit)||!(hit.durationMs>0)||
+        !Number.isFinite(+hit.durationMs)||!t.title||!hit.title)return false;
+    const a=credits(t),b=credits(hit);
+    if(!norm(a.title)||norm(a.title)!==norm(b.title)||a.version!==b.version)return false;
+    if(sameCredits(t,hit))return true;
+    // A compact card may omit artist IDs. Require every credited name in order,
+    // no guest ambiguity, and no conflict between IDs present on both sides.
+    const names=t.artists||[],others=hit.artists||[];
+    return !a.guests.length&&!b.guests.length&&names.length>0&&names.length===others.length&&
+      names.some(person=>!pos(person.id))&&names.every((person,i)=>{
+        const other=others[i],name=norm(person.name);
+        return !!name&&name===norm(other.name)&&pos(other.id)&&(!pos(person.id)||String(person.id)===String(other.id));
+      });
   }
   const match=(t,hit)=>alternative(t,hit)&&isExplicit(hit);
   function candidates(t,hits,index,includeUnmarked=false) {
@@ -158,15 +189,21 @@ const Reprise = (() => {
   function row(item,index) {
     const old=ref(item), track={...normalize(item),id:old.id};
     const direct=track.type==='podcast-episode'?[]:Sources.entries(index,old.id);
-    const files=direct.filter(f=>!f.ms||!track.durationMs||fits({old,track},f,f.ms));
+    const files=direct.filter(f=>track.durationMs?(!f.ms||fits({old,track},f,f.ms)):f.ms>0);
     return {track,old,files,exact:files.length,file:files[0]||null,flagged:!!direct.length||isClean(track),
-      hits:[],choice:'keep',note:direct.length&&!files.length?'Другая длительность в базе':'',failed:false,
+      hits:[],choice:'keep',note:direct.length&&!files.length?(track.durationMs?'Другая длительность в базе':'Нет длительности для сверки файла'):'',failed:false,
       state:'pending',manual:false};
   }
   function decide(r,hits,index,allowFiles,deep=false,prefer=false) {
     r.report=report(r.track);
     r.prefer=prefer;
-    r.hits=candidates(r.track,hits,index,deep||prefer||!!r.report);
+    r.review=!r.track.durationMs;
+    if(r.review){
+      const manual=new Map();
+      for(const h of hits)if(forReview(r.track,h)&&!index.has(id(h.id))&&!manual.has(id(h.id)))
+        manual.set(id(h.id),h);
+      r.hits=[...manual.values()].sort((a,b)=>Number(isExplicit(b))-Number(isExplicit(a))).slice(0,8);
+    }else r.hits=candidates(r.track,hits,index,deep||prefer||!!r.report);
     const found=r.files.slice(0,r.exact);
     const add=f=>{
       if(!found.some(v=>v.key===f.key) && (!f.ms||Math.abs(f.ms-r.track.durationMs)<=5000))found.push(f);
@@ -183,6 +220,9 @@ const Reprise = (() => {
   }
   function choose(r,allowFiles,prefer=r.prefer){
     r.prefer=prefer;
+    if(r.review||!r.track.durationMs){
+      r.choice='keep';r.suggested=false;return r;
+    }
     const marked=r.hits.filter(isExplicit);
     const reliable=r.flagged || !isExplicit(r.track) ||
       (marked.length===1 && explicitLabel.test([marked[0].title,marked[0].version].join(' ')) &&
@@ -241,6 +281,6 @@ const Reprise = (() => {
     }
     return cur;
   }
-  return {pos,id,validId,ref,refs,same,parseIndex,isClean,isExplicit,artist,strip,credits,normalize,missing,report,rank,tolerance,fits,sameSong,match,candidates,row,decide,choose,selected,assertOutput,append};
+  return {pos,id,validId,ref,refs,same,parseIndex,isClean,isExplicit,artist,strip,credits,normalize,missing,report,rank,tolerance,fits,sameSong,forReview,match,candidates,row,decide,choose,selected,assertOutput,append};
 })();
 if (typeof module!=='undefined') module.exports=Reprise;

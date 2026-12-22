@@ -68,7 +68,7 @@ const DiagnosticLog=(()=>{
   }
   function summary(plan){
     const result={};
-    for(const k of ['read','checked','pending','partial','skipped','failures','cached','recovered','elapsed'])
+    for(const k of ['read','checked','pending','partial','skipped','failures','cached','partialCached','retained','recovered','elapsed'])
       result[k]=number(plan?.[k]);
     result.cacheWriteFailed=plan?.noCache===true;
     return result;
@@ -132,12 +132,16 @@ const DiagnosticLog=(()=>{
       this.#event(code,{where:oneOf(where,['operation','search','upload','audio','catalog','runtime','promise','metadata','tag','export']),
         status:httpStatus(e?.status),line:number(line)});
     }
-    http(path,status,ms){
+    http(path,status,ms,failure){
       const clean=path.split('?')[0],route=routes.find(([pattern])=>pattern.test(clean))?.[1]||'other';
       const record=this.requests[route]??={statuses:{}};
       timing(record,ms);
       const code=httpStatus(status);
       amount(record.statuses,code);
+      if(!code){
+        const kind=oneOf(failure,['timeout','abort','json','body','fetch']);
+        amount(record.noResponse??={},kind);
+      }
       if(code===429)this.rateLimits++;
       if(code<200||code>=300){
         this.lastHttp=code;this.#event('requestFailed',{route,status:code,elapsedMs:number(ms)});
@@ -147,8 +151,9 @@ const DiagnosticLog=(()=>{
       this.catalogs[provider(source)]={entries:number(count),elapsedMs:number(ms),status:e?reason(e):'ok'};
       if(e)this.error(e,'catalog');
     }
-    search(total,kept){
+    search(total,kept,partial=false){
       const c=this.candidates;c.queries++;c.returned+=number(total);c.matched+=number(kept);
+      if(partial){amount(c,'untimed');amount(c,'reviewCandidates',number(kept));}
       if(!total)c.empty++;else if(!kept)c.filtered++;
     }
     file(source,step,ms,kind='',e){
@@ -166,7 +171,7 @@ const DiagnosticLog=(()=>{
       const now=this.end??Date.now(),elapsed={...this.elapsed};
       if(this.end===null)amount(elapsed,this.phase,number(now-this.since));
       const rows={states:{},choices:{},reasons:{},missing:{title:0,artist:0,duration:0},personal:0,podcasts:0,
-        exact:0,related:0,extraFailed:0,manual:0,failedFiles:0};
+        exact:0,related:0,extraFailed:0,manual:0,failedFiles:0,reviewOnly:0,unavailable:0,noArtistId:0};
       const marked=[];
       for(const r of plan?.rows||[]){
         amount(rows.states,oneOf(r.state,rowStates));amount(rows.choices,choice(r));amount(rows.reasons,why(r,this.settings));
@@ -176,6 +181,9 @@ const DiagnosticLog=(()=>{
           if(!r.track.title)rows.missing.title++;
           if(!core.artist(r.track))rows.missing.artist++;
           if(!r.track.durationMs)rows.missing.duration++;
+          if(!r.track.artists?.length||r.track.artists.some(a=>!core.pos(a.id)))rows.noArtistId++;
+          if(r.track.available===false||r.track.availableForListening===false)rows.unavailable++;
+          if(r.review&&(r.files.length||r.hits.length))rows.reviewOnly++;
         }
         if(r.exact)rows.exact++;if(r.related)rows.related++;if(r.manual)rows.manual++;
         if(r.track.extraFailed)rows.extraFailed++;if(r.fileError)rows.failedFiles++;
@@ -184,7 +192,7 @@ const DiagnosticLog=(()=>{
       const browser=Number(/(?:Edg|Chrome)\/(\d+)/.exec(globalThis.navigator?.userAgent||'')?.[1]);
       const build=done?{changed:number(done.changed),files:number(done.files),problems:number(done.problems),
         fallback:number(done.fallback),reused:done.reused===true}:null;
-      return {schema:1,app:'Reprise',version:'0.4.0',browserMajor:number(browser),phase:this.phase,state:this.state,
+      return {schema:1,app:'Reprise',version:'0.4.1',browserMajor:number(browser),phase:this.phase,state:this.state,
         elapsedMs:number(now-this.start),phaseMs:elapsed,settings:this.settings,scan:summary(plan),rows,build,
         requests:this.requests,retries:this.retries,pauseSeconds:this.pauseSeconds,rateLimits:this.rateLimits,
         search:this.candidates,catalogs:this.catalogs,audio:this.audio,errors:this.errors,recent:this.events,

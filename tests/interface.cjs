@@ -87,6 +87,8 @@ const fs=require('fs'),assert=require('assert/strict');
       }
       if(p==='/search')return result({tracks:{results:Object.entries(versions).find(([key])=>url.searchParams.get('text').includes(key))?.[1]||[]}});
       if(p==='/loader/upload-url'){folder=playlists[url.searchParams.get('playlist-id').split(':')[1]];return result({'ugc-track-id':key,'post-target':'https://music-loader.music.yandex.ru/upload-target/demo'});}
+      if(p==='/tracks/3/full-info')return result({track:src[0].track});
+      if(p==='/albums/115/with-tracks')return result({id:115,volumes:[[]]});
       if(p==='/tracks')return result([{id:key,available:true,durationMs:2000}]);
       if(p.startsWith('/ugc/'))return result({});
       throw Error('Unexpected route '+p);
@@ -210,11 +212,16 @@ const fs=require('fs'),assert=require('assert/strict');
     assert.equal(partial.rateLimits,1);
     assert.equal(partial.requests.search.statuses[429],1);
     assert.equal(partial.scan.pending+partial.scan.failures,3);
+    await page.selectOption('#filter','failed');
+    assert.equal(await page.locator('.row').count(),1);
     await page.selectOption('#filter','issues');
     assert.equal(await page.locator('.row').count(),3);
     await page.click('#scan');
     await page.waitForFunction(()=>!document.querySelector('#scan').disabled && document.querySelector('#total').textContent==='4 / 4');
-    assert.match(await page.textContent('#sub'),/Из кэша 1/);
+    assert.match(await page.textContent('#sub'),/Сохранено с прошлого прохода 1/);
+    const resumed=await exportLog();
+    assert.equal(resumed.scan.retained,1);
+    assert.equal(resumed.requests.search.count,3);
     assert.equal(calls.filter(p=>p.endsWith('/create')).length,2);
     const summary=await page.evaluate(async()=>{
       const chunks=[];
@@ -250,6 +257,32 @@ const fs=require('fs'),assert=require('assert/strict');
     release();
     await page.waitForFunction(()=>!document.querySelector('#scan').disabled);
     assert.equal((await exportLog()).state,'stopped');
+    // A release with an unknown duration can be reviewed, never silently selected.
+    src[0].track.durationMs=0;
+    await page.uncheck('#index');
+    await page.click('#scan');
+    await page.waitForFunction(()=>!document.querySelector('#scan').disabled && document.querySelector('#total').textContent==='3 / 4');
+    assert.equal(await page.textContent('#selected'),'0');
+    await page.selectOption('#filter','untimed');
+    assert.equal(await page.locator('.row').count(),1);
+    await page.selectOption('#filter','review');
+    assert.equal(await page.locator('.row').count(),1);
+    assert.equal(await page.locator('.row select').evaluate(el=>el.value),'keep');
+    assert.match(await page.textContent('.row select'),/0:02/);
+    const manual=await exportLog();
+    assert.equal(manual.rows.reviewOnly,1);
+    assert.equal(manual.rows.missing.duration,1);
+    assert.equal(manual.scan.partial,1);
+    await page.locator('.row select').selectOption('id:8');
+    assert.equal(await page.textContent('#selected'),'1');
+    assert.equal(await page.isEnabled('#build'),true);
+    await page.click('#scan');
+    await page.waitForFunction(()=>!document.querySelector('#scan').disabled && document.querySelector('#total').textContent==='3 / 4');
+    const repeat=await exportLog();
+    assert.equal(repeat.scan.partialCached,1);
+    assert.equal(repeat.requests.detail,undefined);
+    assert.equal(repeat.requests.search,undefined);
+    assert.equal(repeat.rows.choices.keep,4);
     for(const log of reports){
       assert.doesNotMatch(JSON.stringify(log),/25168291|Город|Слушатель|Контур|Письма|00000000-|tone.mp3|Станция|https?:|Мне нравится|users\//);
     }

@@ -28,7 +28,7 @@ dotnet build Reprise.csproj -c Release -p:EnableWindowsTargeting=true -o dist
 Если оболочка не раскрывает звёздочку, перечисли файлы явно.
 
 ```sh
-node --test tests/core.test.js tests/diagnostics.test.js
+node --test tests/core.test.js tests/diagnostics.test.js tests/resume.test.js
 ```
 
 Для интерфейса нужны FFmpeg в PATH, Playwright и браузер Chromium с поддержкой AAC. В CI используется Google Chrome. Укажи путь к нему в переменной окружения `REPRISE_CHROMIUM`, если встроенный Chromium не поддерживает формат.
