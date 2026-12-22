@@ -1,0 +1,10 @@
+bin/
+obj/
+*.user
+*.zip
+*.exe
+*.dll
+*.ico
+.vs/
+node_modules/
+*.log
