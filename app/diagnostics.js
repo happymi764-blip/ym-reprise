@@ -68,9 +68,10 @@ const DiagnosticLog=(()=>{
   }
   function summary(plan){
     const result={};
-    for(const k of ['read','checked','pending','partial','skipped','failures','cached','partialCached','retained','recovered','elapsed','byArtist','viaFallback','extraFailures','reduced'])
+    for(const k of ['read','checked','pending','partial','skipped','failures','cached','partialCached','retained','recovered','elapsed','byArtist','viaFallback','viaTitle','refinable','refined','extraFailures','reduced'])
       result[k]=number(plan?.[k]);
     result.quick=plan?.quick===true;
+    result.catalogCount=number(plan?.index?.sources?.length??plan?.catalogCount);
     result.cacheWriteFailed=plan?.noCache===true;
     return result;
   }
@@ -96,7 +97,7 @@ const DiagnosticLog=(()=>{
       this.lastCheckpoint=0;
     }
     configure(options){
-      for(const key of ['index','files','deep','prefer','automatic','fresh','quick'])
+      for(const key of ['index','files','deep','prefer','automatic','fresh','quick','refine'])
         if(typeof options[key]==='boolean')this.settings[key]=options[key];
     }
     attach(storage,uid){
@@ -152,9 +153,9 @@ const DiagnosticLog=(()=>{
       this.catalogs[provider(source)]={entries:number(count),elapsedMs:number(ms),status:e?reason(e):'ok'};
       if(e)this.error(e,'catalog');
     }
-    attempt(extra,gap){
+    attempt(mode,gap){
       const c=this.candidates;
-      amount(c,extra?'supplementalRequests':'primaryRequests');
+      amount(c,mode==='title'?'titleRequests':mode==='extra'?'supplementalRequests':'primaryRequests');
       c.maxGapMs=Math.max(c.maxGapMs||0,number(gap));
     }
     search(total,kept,partial=false){
@@ -177,7 +178,7 @@ const DiagnosticLog=(()=>{
       const now=this.end??Date.now(),elapsed={...this.elapsed};
       if(this.end===null)amount(elapsed,this.phase,number(now-this.since));
       const rows={states:{},choices:{},reasons:{},missing:{title:0,artist:0,duration:0},personal:0,podcasts:0,
-        exact:0,related:0,extraFailed:0,manual:0,failedFiles:0,reviewOnly:0,unavailable:0,noArtistId:0};
+        exact:0,related:0,extraFailed:0,manual:0,failedFiles:0,reviewOnly:0,unavailable:0,untimedUnavailable:0,noArtistId:0};
       const marked=[];
       for(const r of plan?.rows||[]){
         amount(rows.states,oneOf(r.state,rowStates));amount(rows.choices,choice(r));amount(rows.reasons,why(r,this.settings));
@@ -188,7 +189,10 @@ const DiagnosticLog=(()=>{
           if(!core.artist(r.track))rows.missing.artist++;
           if(!r.track.durationMs)rows.missing.duration++;
           if(!r.track.artists?.length||r.track.artists.some(a=>!core.pos(a.id)))rows.noArtistId++;
-          if(r.track.available===false||r.track.availableForListening===false)rows.unavailable++;
+          if(r.track.available===false||r.track.availableForListening===false){
+            rows.unavailable++;
+            if(!r.track.durationMs)rows.untimedUnavailable++;
+          }
           if(r.review&&(r.files.length||r.hits.length))rows.reviewOnly++;
         }
         if(r.exact)rows.exact++;if(r.related)rows.related++;if(r.manual)rows.manual++;
@@ -198,7 +202,7 @@ const DiagnosticLog=(()=>{
       const browser=Number(/(?:Edg|Chrome)\/(\d+)/.exec(globalThis.navigator?.userAgent||'')?.[1]);
       const build=done?{changed:number(done.changed),files:number(done.files),problems:number(done.problems),
         fallback:number(done.fallback),reused:done.reused===true}:null;
-      return {schema:1,app:'Reprise',version:'0.4.2',browserMajor:number(browser),phase:this.phase,state:this.state,
+      return {schema:1,app:'Reprise',version:'0.4.3',browserMajor:number(browser),phase:this.phase,state:this.state,
         elapsedMs:number(now-this.start),phaseMs:elapsed,settings:this.settings,scan:summary(plan),rows,build,
         requests:this.requests,retries:this.retries,pauseSeconds:this.pauseSeconds,rateLimits:this.rateLimits,
         search:this.candidates,catalogs:this.catalogs,audio:this.audio,errors:this.errors,recent:this.events,

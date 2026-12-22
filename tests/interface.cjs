@@ -12,7 +12,7 @@ const fs=require('fs'),assert=require('assert/strict');
   try {
     const page=await browser.newPage({viewport:{width:1090,height:760}});
     const errs=[],calls=[],reports=[];
-    let cancelSave=false,holdSearch;
+    let cancelSave=false,holdSearch,loseExtra=false;
     const exportLog=async()=>{
       await page.click('#saveLog');
       await page.waitForFunction(()=>!document.querySelector('#saveLog').disabled);
@@ -84,6 +84,10 @@ const fs=require('fs'),assert=require('assert/strict');
       if(p==='/search'&&holdSearch)await holdSearch;
       if(p==='/search' && throttle && url.searchParams.get('text').includes('Письма')){
         throttle=false;return {id,reply:{status:429,retryAfter:200}};
+      }
+      if(p==='/search' && loseExtra && url.searchParams.get('text').includes('Синий') &&
+        url.searchParams.get('text').endsWith('explicit')){
+        loseExtra=false;return {id,reply:{status:0,failure:'fetch'}};
       }
       if(p==='/search')return result({tracks:{results:Object.entries(versions).find(([key])=>url.searchParams.get('text').includes(key))?.[1]||[]}});
       if(p==='/loader/upload-url'){folder=playlists[url.searchParams.get('playlist-id').split(':')[1]];return result({'ugc-track-id':key,'post-target':'https://music-loader.music.yandex.ru/upload-target/demo'});}
@@ -304,9 +308,25 @@ const fs=require('fs'),assert=require('assert/strict');
     assert.equal(fast.requests.search,undefined);
     assert.equal(fast.requests.detail,undefined);
     assert.equal(fast.scan.pending,4);
+    loseExtra=true;
     await page.click('#scan');
     await page.waitForFunction(()=>!document.querySelector('#scan').disabled);
     assert.equal((await exportLog()).scan.pending,0);
+    assert.equal((await exportLog()).scan.refinable,1);
+    assert.equal(await page.isVisible('#refine'),true);
+    await page.selectOption('#filter','limited');
+    assert.equal(await page.locator('.row').count(),1);
+    await page.click('#refine');
+    await page.waitForFunction(()=>!document.querySelector('#scan').disabled);
+    const refined=await exportLog();
+    assert.equal(refined.scan.refined,1);
+    assert.equal(refined.scan.retained,3);
+    assert.equal(refined.requests.search.count,1);
+    assert.equal(refined.settings.refine,true);
+    assert.equal(refined.search.primaryRequests,undefined);
+    assert.equal(refined.search.supplementalRequests,1);
+    assert.equal(await page.isVisible('#refine'),false);
+    assert.equal(await page.locator('.row').count(),4);
     for(const log of reports){
       assert.doesNotMatch(JSON.stringify(log),/25168291|Город|Слушатель|Контур|Письма|00000000-|tone.mp3|Станция|https?:|Мне нравится|users\//);
     }

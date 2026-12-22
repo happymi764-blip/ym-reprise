@@ -8,7 +8,10 @@ class Engine {
   put(key,val){this.store.setItem('rp1.'+this.api.uid+'.'+key,JSON.stringify(val));}
   async analyze(src,index,opts) {
     const api=this.api;
-    const resume=!opts.fresh&&opts.resume?.src===String(src)&&opts.resume.incomplete?opts.resume:null;
+    const refine=!!opts.refine;
+    if(refine&&(opts.quick||opts.fresh||opts.resume?.src!==String(src)||opts.resume.incomplete||!opts.resume.refinable))
+      throw Error('Сначала заверши основной поиск в этом плейлисте.');
+    const resume=!opts.fresh&&opts.resume?.src===String(src)&&(opts.resume.incomplete||refine)?opts.resume:null;
     this.progress(resume?'Сверяю порядок перед продолжением':'Читаю весь плейлист',0,1);
     const start=Date.now();
     api.resetQueue?.();api.quick=!!opts.quick;
@@ -21,27 +24,37 @@ class Engine {
     const key=(t,mode,flag,reported)=>JSON.stringify([String(t.id),t.title,t.version,t.durationMs,
       t.artists?.map(a=>a.id),mode,!!flag,...(reported?['reported-v3']:[]),
       ...(!t.durationMs?['manual-1',C.artist(t),!!opts.files]:[])]);
+    const unavailable=t=>!t.durationMs&&(t.available===false||t.availableForListening===false);
     const valid=v=>v&&Array.isArray(v.hits)&&Number.isFinite(v.time)&&v.time<=Date.now()&&
-      Date.now()-v.time<(v.partial||v.limited?partialTTL:ttl);
+      Date.now()-v.time<(v.partial&&!v.unavailable||v.limited?partialTTL:ttl);
     const savedFor=r=>{
       if(opts.fresh)return;
       for(const deep of (opts.deep?[true]:[false,true])){
         const v=old[key(r.track,deep,r.flagged,C.report(r.track))];
-        if(valid(v)&&Boolean(v.partial)===!r.track.durationMs)return v;
+        if(valid(v)&&Boolean(v.partial)===!r.track.durationMs&&
+          (!v.unavailable||unavailable(r.track)))return {...v,fromDeep:deep};
       }
     };
     const recent=t=>!t.durationMs&&t.title&&C.artist(t)&&!!savedFor(C.row(t,index));
     const pl=await api.source(src,this.progress,index,{resume,recent});
     api.diag?.stage('search');
+    const refining=new Map();
     const rows=(pl.tracks||[]).map((item,i)=>{
       const previous=resume?.rows[i];
+      if(refine&&(previous.track.extraFailed||previous.track.reduced)){
+        const track={...previous.track,extraFailed:false,reduced:false,retryMask:0,searchMethod:''};
+        const row=C.row({...previous.old,track},index);
+        if(previous.feedback)row.feedback=previous.feedback;
+        refining.set(row,previous);
+        return row;
+      }
       if(previous&&!['pending','error'].includes(previous.state))return previous;
       const current=C.row(item,index);
       if(previous?.feedback)current.feedback=previous.feedback;
       return current;
     });
     if(!rows.length)throw Error('В этом плейлисте нет треков.');
-    const plan={byArtist:0,viaFallback:0,extraFailures:0,reduced:0,quick:false,src:String(src),name:String(src)==='3'?'Мне нравится':pl.title,rows,
+    const plan={byArtist:0,viaFallback:0,viaTitle:0,refinable:0,refined:0,extraFailures:0,reduced:0,quick:false,src:String(src),name:String(src)==='3'?'Мне нравится':pl.title,rows,
       failures:0,checked:0,cached:0,partialCached:0,retained:0,skipped:0,partial:0,recovered:pl.recovered||0,
       read:rows.length,stopped:'',index};
     // Only filtered candidates are cached. Untimed candidates remain manual-only.
@@ -89,16 +102,30 @@ class Engine {
       r.choice=available?choice:'keep';
       if(!available)r.note='Прошлый ручной вариант недоступен. Проверь выбор.';
     };
+    const limits=r=>{
+      if(r.track.extraFailed)plan.extraFailures++;
+      if(r.track.reduced)plan.reduced++;
+      if(r.track.extraFailed||r.track.reduced)plan.refinable++;
+    };
+    const retain=r=>{
+      plan.retained++;visited++;
+      if(r.state==='checked')plan.checked++;
+      if(r.state==='partial')plan.partial++;
+      if(r.state==='skipped')plan.skipped++;
+      limits(r);
+    };
     const process=(r,hits,fromCache=false)=>{
       C.decide(r,hits,index,opts.files,opts.deep,opts.prefer);
       if(!fromCache&&['artist','artistFallback'].includes(r.track.searchMethod))plan.byArtist++;
       if(!fromCache&&r.track.searchMethod==='artistFallback')plan.viaFallback++;
-      if(r.track.extraFailed)plan.extraFailures++;
-      if(r.track.reduced)plan.reduced++;
+      if(!fromCache&&r.track.searchMethod==='titleFallback')plan.viaTitle++;
+      limits(r);
+      if(r.track.extraFailed||r.track.reduced)r.retryHits=hits;
+      else if(refine)plan.refined++;
       const missing=C.missing(r.track);
       if(missing.length){
         r.state='partial';r.note='Поиск выполнен, для сравнения отсутствуют данные — '+missing.join(', ')+'.';
-        if(r.review&&r.hits.length)r.note+=' Доступен ручной выбор по названию и исполнителю.';
+        if(r.review&&(r.hits.length||r.files.length))r.note+=' Доступен ручной выбор по названию и исполнителю.';
         plan.partial++;
         if(fromCache)plan.partialCached++;
       }else{
@@ -109,12 +136,7 @@ class Engine {
     };
     for(const r of rows){
       if(r.state!=='pending'){
-        plan.retained++;visited++;
-        if(r.state==='checked')plan.checked++;
-        if(r.state==='partial')plan.partial++;
-        if(r.state==='skipped')plan.skipped++;
-        if(r.track.extraFailed)plan.extraFailures++;
-        if(r.track.reduced)plan.reduced++;
+        retain(r);
         continue;
       }
       const t=r.track;
@@ -131,11 +153,18 @@ class Engine {
       const saved=resume?null:savedFor(r);
       if(saved&&(!C.missing(t).length||saved.partial&&C.artist(t))){
         if(saved.limited==='extra')t.extraFailed=true;
+        if(saved.limited){
+          r.retryDeep=saved.fromDeep;
+          // Older cache entries lack a step mask. In normal mode only the
+          // credits query could have failed, except for special reports.
+          t.retryMask=saved.mask??(!saved.fromDeep||saved.limited==='reduced'?2:0);
+        }
         if(saved.limited==='reduced')t.reduced=true;
         r.fromCache=true;
         process(r,saved.hits,true);
         continue;
       }
+      if(refine)C.decide(r,refining.get(r).retryHits||[],index,opts.files,opts.deep,opts.prefer);
       restoreChoice(r);
       if(!unique.has(k)){
         const job={batch:[]};
@@ -153,16 +182,29 @@ class Engine {
         const wasMissing=C.missing(t).length>0;
         try{
           api.check();
-          const hits=await api.search(t,opts.deep,s=>show('Пауза Яндекса · '+s+' с',true),opts.files&&r.exact>0);
+          const prior=refining.get(r);
+          const retry=prior?{mask:prior.track.retryMask}:null;
+          const searchDeep=!!(opts.deep||prior?.retryDeep);
+          const hits=await api.search(t,searchDeep,s=>show('Пауза Яндекса · '+s+' с',true),opts.files&&r.exact>0,retry);
           if(!Array.isArray(hits))throw Error('Некорректный результат поиска');
           const partial=!t.durationMs;
-          const kept=hits.filter(h=>partial?C.forReview(t,h):C.sameSong(t,h)).map(compact);
+          const keep=h=>partial?C.forReview(t,h):C.sameSong(t,h);
+          const kept=hits.filter(keep).map(compact);
           api.diag?.search(hits.length,kept.length,partial);
+          if(prior){
+            // Keep previously verified editions when an optional response is
+            // empty. A newly returned card with the same ID takes precedence.
+            const seen=new Set(hits.map(h=>C.id(h.id)));
+            for(const h of prior.retryHits||[]){
+              if(!seen.has(C.id(h.id))&&keep(h)){kept.push(h);seen.add(C.id(h.id));}
+            }
+          }
           if(!C.missing(t).length||partial&&t.title&&C.artist(t)){
-            const savedKey=key(t,!!opts.deep,r.flagged,r.report);
+            const savedKey=key(t,searchDeep,r.flagged,r.report);
             const limited=t.extraFailed?'extra':t.reduced?'reduced':undefined;
             if(!limited||!valid(old[savedKey])||old[savedKey].limited)
-              cache.set(savedKey,{time:Date.now(),hits:kept,partial,limited});
+              cache.set(savedKey,{time:Date.now(),hits:kept,partial,limited,
+                unavailable:unavailable(t)||undefined,mask:limited?t.retryMask:undefined});
             if(++changes%40===0)flush();
           }
           for(const item of batch){
@@ -175,7 +217,9 @@ class Engine {
               item.track.searchMethod=t.searchMethod;
               item.track.extraFailed=t.extraFailed;
               item.track.reduced=t.reduced;
+              item.track.retryMask=t.retryMask;
             }
+            if(t.extraFailed||t.reduced)item.retryDeep=searchDeep;
             process(item,kept);
           }
           consecutive=0;
@@ -183,6 +227,10 @@ class Engine {
           if(api.stopped||api.quick||e.deferred)break;
           api.diag?.error(e,'search');
           for(const item of batch){
+            if(refine){
+              Object.assign(item,refining.get(item));retain(item);
+              continue;
+            }
             item.state='error';item.failed=true;
             item.note='Ошибка поиска'+(e.status?' · HTTP '+e.status:'')+'. Можно продолжить проверку.';
             plan.failures++;visited++;
@@ -198,10 +246,15 @@ class Engine {
     };
     await Promise.all(Array.from({length:Math.min(3,jobs.length)},worker));
     if(api.stopped)plan.stopped='Остановлено пользователем.';
+    // Cancellation, access errors and network failures during refinement
+    // must leave the last successful plan usable, including manual choices.
+    for(const [item,prior] of refining)if(item.state==='pending'){
+      Object.assign(item,prior);retain(item);
+    }
     if(changes)flush();
     plan.pending=rows.filter(r=>r.state==='pending').length;
     plan.quick=!!(api.quick&&plan.pending);
-    plan.incomplete=!!(plan.pending || plan.failures || plan.stopped);
+    plan.incomplete=!!(plan.pending || plan.failures || plan.stopped&&!refine);
     plan.elapsed=Date.now()-start;
     show('Обработано',true);
     return plan;

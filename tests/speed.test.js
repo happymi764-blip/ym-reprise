@@ -16,7 +16,7 @@ function fixture(input,reply,index=new Map()){
   api.playlist=async()=>({kind:3,tracks:structuredClone(input)});
   const engine=new Engine(api,{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)});
   const scan=(options={})=>engine.analyze(3,index,{deep:true,prefer:true,files:true,...options});
-  return {api,calls,scan};
+  return {api,calls,scan,store};
 }
 
 test('A complete artist list serves concurrent workers and duplicate positions with a single read',async()=>{
@@ -126,4 +126,140 @@ test('Transport backoff is bounded, recovers after good reads and leaves HTTP 42
   await api.throttle(15,()=>{});
   for(let i=0;i<60;i++)api.observeSearch(200);
   assert.deepEqual([api.networkGap,api.spacing],[165,330]);
+});
+
+test('Broader fallback requires matching credits and recording, even if the service returns a valid page',async()=>{
+  const t=song(17),hit=edition(t);
+  for(const [results,valid] of [[[t,hit],true],[[hit],true],[[t],true],[[],false],
+    [[{...hit,durationMs:199000}],false],[[{...t,artists:song(17,42).artists}],false],
+    [[{...hit,version:'Live'}],false],[[{...hit,available:false}],false]]){
+    const {api,scan,calls}=fixture([t],p=>{
+      if(p.startsWith('artists/'))return catalog([song(1)]);
+      const text=new URLSearchParams(p.split('?')[1]).get('text');
+      return text===t.title?search(results):failure;
+    });
+    const p=await scan({deep:false});
+    assert.deepEqual([p.viaTitle,p.failures,p.checked],valid?[1,0,1]:[0,1,0]);
+    assert.equal(api.diag.report(p).search.titleRequests,1);
+    assert.equal(calls.length,valid?3:4);
+    assert.equal(p.rows[0].choice,valid&&results.includes(hit)?'id:'+hit.id:'keep');
+  }
+});
+
+test('Title fallback honours service backoff and access restrictions, with no further fallback',async()=>{
+  for(const status of [401,403,429]){
+    const {scan,calls}=fixture([song(22)],(_,paths)=>paths.length<3?failure:{status,retryAfter:360});
+    const p=await scan();
+    assert(p.stopped);
+    assert.deepEqual([p.failures,p.viaTitle,calls.length],[1,0,3]);
+  }
+});
+
+test('Retry only the missed steps after cache and keep manual choices, marks and duplicate order',async()=>{
+  const t=song(20),unchanged=song(25),old={...edition(t),explicit:false};
+  let healthy=false;
+  const {scan,calls,api}=fixture([t,unchanged,t],p=>{
+    const text=new URLSearchParams(p.split('?')[1]).get('text');
+    if(text.includes(unchanged.title))return search([edition(unchanged)]);
+    if(text.includes('explicit')||p.includes('page=1'))return healthy?search([]):failure;
+    return search([t,old],5);
+  });
+  const first=await scan();
+  assert.equal(first.refinable,2);
+  const p=await scan();
+  assert.equal(p.cached,3);
+  assert.equal(p.rows[0].track.retryMask,3);
+  p.rows[0].manual=true;p.rows[0].choice='keep';
+  p.rows[2].manual=true;p.rows[2].choice='id:'+old.id;
+  p.rows[2].feedback={problem:'censored',ids:false};
+  calls.length=0;healthy=true;api.diag.reset('search');
+  const next=await scan({refine:true,resume:p});
+  assert.deepEqual([next.refined,next.retained,next.refinable,next.checked],[2,1,0,3]);
+  assert.deepEqual(next.rows.map(r=>r.choice),['keep','id:80025','id:80020']);
+  assert.equal(next.rows[2].feedback.problem,'censored');
+  assert.equal(calls.length,2);
+  assert(calls[0].includes('page=1')&&calls[1].includes('explicit'));
+  assert.equal(api.diag.report(next).search.primaryRequests,undefined);
+  assert.equal((await scan()).refinable,0);
+  assert.equal(calls.length,2);
+});
+
+test('A failed, paused or interrupted refinement preserves all earlier results and remains retryable',async()=>{
+  const t=song(73),input=[t];
+  let outcome=failure;
+  const {scan,api,calls}=fixture(input,p=>p.includes('explicit')?outcome:search([{...edition(t),explicit:false}]));
+  const p=await scan();
+  for(const status of [0,429,403]){
+    outcome={status,retryAfter:400};
+    const next=await scan({resume:p,refine:true});
+    assert.deepEqual([next.pending,next.checked,next.failures,next.refinable],[0,1,0,1]);
+    assert.equal(next.rows[0].choice,'id:80073');
+    if(status)assert(next.stopped);
+  }
+  const stopped=await scan({resume:p,refine:true,onUpdate:()=>{api.stopped=true;}});
+  assert.deepEqual([stopped.refinable,stopped.checked,stopped.rows[0].choice],[1,1,'id:80073']);
+  api.stopped=false;calls.length=0;input.push(song(80));
+  await assert.rejects(scan({resume:p,refine:true}),/плейлист изменился/);
+  assert.equal(calls.length,0);
+});
+
+test('Untimed indexed editions offer a timed manual file only for the verified version',()=>{
+  const core=require('../app/core'),t={...song(7),durationMs:0,available:false},alt=edition(song(7));
+  const files=[{ref:alt.id,key:'valid',ms:141000},{ref:alt.id,key:'from-card',ms:0},
+    {ref:alt.id,key:'wrong',ms:360000},{ref:'6000',key:'other',ms:141000}];
+  const index=new Map([[alt.id,files]]);
+  const decide=h=>core.decide(core.row(t,index),[h],index,true,true,true);
+  const r=decide(alt);
+  assert.deepEqual(r.files.map(f=>f.ms),[141000,140000]);
+  assert.equal(files[1].ms,0);
+  assert.equal(r.hits.length,0);
+  assert.deepEqual([r.track.durationMs,r.choice,r.review],[0,'keep',true]);
+  r.choice='file:from-card';
+  assert.equal(core.selected(r).file.key,'from-card');
+  assert(!core.fits(r,r.files[1],160000));
+  for(const patch of [{version:'Live'},{durationMs:0},{artists:song(7,999).artists},{available:false}]){
+    assert.equal(decide({...alt,...patch}).files.length,0);
+  }
+});
+
+test('Unavailable untimed cards avoid repetitive detail reads while batch updates still restore timing',async()=>{
+  const t={...song(29),durationMs:0,available:false};
+  let resolved=false;
+  const {api,scan,store,calls}=fixture([t],p=>p.startsWith('tracks?')?ok(resolved?[song(29)]:[]):
+    p.startsWith('tracks')?ok([]):search([edition(song(29))]));
+  const age=ms=>{
+    const k='rp1.3.search.2',entries=JSON.parse(store.get(k));
+    for(const v of Object.values(entries))v.time=Date.now()-ms;
+    store.set(k,JSON.stringify(entries));
+  };
+  const first=await scan();
+  assert.equal(api.diag.report(first).rows.untimedUnavailable,1);
+  age(60*60*1000);calls.length=0;
+  const cached=await scan();
+  assert.deepEqual([cached.partialCached,cached.rows[0].choice],[1,'keep']);
+  assert(calls.every(p=>p.startsWith('tracks?')||p==='tracks'));
+  age(25*60*60*1000);
+  assert.equal((await scan()).partialCached,0);
+  t.available=true;
+  assert.equal((await scan()).partialCached,0);
+  t.available=false;resolved=true;
+  const fixed=await scan();
+  assert.deepEqual([fixed.rows[0].track.durationMs,fixed.checked,fixed.partial],[140000,1,0]);
+});
+
+test('Older cached refinements keep their original search depth during a normal scan',async()=>{
+  const t=song(17);
+  let healthy=false;
+  const {scan,calls,store}=fixture([t],p=>p.includes('explicit')?(healthy?search([edition(t)]):failure):search([t]));
+  await scan();
+  const k='rp1.3.search.2',entries=JSON.parse(store.get(k));
+  for(const v of Object.values(entries))delete v.mask;
+  store.set(k,JSON.stringify(entries));
+  const p=await scan({deep:false});
+  assert.deepEqual([p.cached,p.refinable],[1,1]);
+  calls.length=0;healthy=true;
+  const refined=await scan({resume:p,refine:true,deep:false});
+  assert.deepEqual([refined.refined,refined.rows[0].choice],[1,'id:80017']);
+  assert(calls.some(path=>path.includes('explicit')));
+  assert.equal((await scan()).refinable,0);
 });
