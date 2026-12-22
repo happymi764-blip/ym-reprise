@@ -8,26 +8,47 @@ class Engine {
   put(key,val){this.store.setItem('rp1.'+this.api.uid+'.'+key,JSON.stringify(val));}
   async analyze(src,index,opts) {
     const api=this.api;
-    this.progress('Читаю весь плейлист',0,1);
+    const resume=!opts.fresh&&opts.resume?.src===String(src)&&opts.resume.incomplete?opts.resume:null;
+    this.progress(resume?'Сверяю порядок перед продолжением':'Читаю весь плейлист',0,1);
     const start=Date.now();
     api.resetQueue?.();
-    const pl=await api.source(src,this.progress,index);
+    const cacheKey='search.2',ttl=24*60*60*1000,partialTTL=30*60*1000;
+    let old={};
+    if(!opts.fresh)try{old=this.get(cacheKey)||{};}catch{/* A damaged cache can be rebuilt. */}
+    const cache=new Map();
+    const key=(t,mode,flag,reported)=>JSON.stringify([String(t.id),t.title,t.version,t.durationMs,
+      t.artists?.map(a=>a.id),mode,!!flag,...(reported?['reported-v3']:[]),
+      ...(!t.durationMs?['manual-1',C.artist(t),!!opts.files]:[])]);
+    const valid=v=>v&&Array.isArray(v.hits)&&Number.isFinite(v.time)&&v.time<=Date.now()&&
+      Date.now()-v.time<(v.partial?partialTTL:ttl);
+    const savedFor=r=>{
+      for(const deep of (opts.deep?[true]:[false,true])){
+        const v=old[key(r.track,deep,r.flagged,C.report(r.track))];
+        if(valid(v)&&Boolean(v.partial)===!r.track.durationMs)return v;
+      }
+    };
+    const recent=t=>!t.durationMs&&t.title&&C.artist(t)&&!!savedFor(C.row(t,index));
+    const pl=await api.source(src,this.progress,index,{resume,recent});
     api.diag?.stage('search');
-    const rows=(pl.tracks||[]).map(item=>C.row(item,index));
+    const rows=(pl.tracks||[]).map((item,i)=>{
+      const previous=resume?.rows[i];
+      if(previous&&!['pending','error'].includes(previous.state))return previous;
+      const current=C.row(item,index);
+      if(previous?.feedback)current.feedback=previous.feedback;
+      return current;
+    });
     if(!rows.length)throw Error('В этом плейлисте нет треков.');
     const plan={src:String(src),name:String(src)==='3'?'Мне нравится':pl.title,rows,
-      failures:0,checked:0,cached:0,skipped:0,partial:0,recovered:pl.recovered||0,read:rows.length,stopped:'',index};
-    // One cache per account. Store only strictly matching candidates, never full search responses.
-    const cacheKey='search.2';
-    const old=opts.fresh?{}:this.get(cacheKey)||{};
-    const cache=new Map(),ttl=24*60*60*1000;
+      failures:0,checked:0,cached:0,partialCached:0,retained:0,skipped:0,partial:0,recovered:pl.recovered||0,
+      read:rows.length,stopped:'',index};
+    // Only filtered candidates are cached. Untimed candidates remain manual-only.
     const compact=t=>({id:String(t.id),realId:t.realId,title:t.title,version:t.version,explicit:t.explicit,
       contentWarning:t.contentWarning,durationMs:t.durationMs,available:t.available,availableForListening:t.availableForListening,
       type:t.type,artists:(t.artists||[]).map(a=>({id:a.id,name:a.name})),
       albums:(t.albums||[]).slice(0,1).map(a=>({id:a.id,title:a.title,version:a.version}))});
     const flush=()=>{
       try {
-        const merged=Object.entries(old).filter(([k,v])=>!cache.has(k)&&Date.now()-v.time<ttl);
+        const merged=Object.entries(old).filter(([k,v])=>!cache.has(k)&&valid(v));
         let used=0;
         const out=Object.create(null);
         for(const [k,v] of [...cache,...merged]){
@@ -53,7 +74,9 @@ class Engine {
       const missing=C.missing(r.track);
       if(missing.length){
         r.state='partial';r.note='Поиск выполнен, для сравнения отсутствуют данные — '+missing.join(', ')+'.';
+        if(r.review&&r.hits.length)r.note+=' Доступен ручной выбор по названию и исполнителю.';
         plan.partial++;
+        if(fromCache)plan.partialCached++;
       }else{
         r.state='checked';plan.checked++;
         if(fromCache)plan.cached++;
@@ -61,6 +84,13 @@ class Engine {
       visited++;
     };
     for(const r of rows){
+      if(r.state!=='pending'){
+        plan.retained++;visited++;
+        if(r.state==='checked')plan.checked++;
+        if(r.state==='partial')plan.partial++;
+        if(r.state==='skipped')plan.skipped++;
+        continue;
+      }
       const t=r.track;
       C.decide(r,[],index,opts.files,opts.deep,opts.prefer);
       if(!C.pos(r.old.id)||t.type==='podcast-episode'||!t.title){
@@ -71,16 +101,14 @@ class Engine {
           (r.file?' · есть совпадение в каталоге.':'.');
         visited++;continue;
       }
-      const base=[r.old.id,t.title,t.version,t.durationMs,t.artists?.map(a=>a.id)];
-      const key=mode=>JSON.stringify([...base,mode,!!r.flagged,...(r.report?['reported-v3']:[])]);
-      const k=key(!!opts.deep);
-      const saved=old[k]||(!opts.deep&&old[key(true)]);
-      if(saved && Date.now()-saved.time<ttl && Array.isArray(saved.hits)&&!C.missing(t).length){
+      const k=key(t,!!opts.deep,r.flagged,r.report);
+      const saved=savedFor(r);
+      if(saved&&(!C.missing(t).length||saved.partial&&C.artist(t))){
         process(r,saved.hits,true);
         continue;
       }
       if(!unique.has(k)){
-        const job={k,batch:[]};
+        const job={batch:[]};
         unique.set(k,job);jobs.push(job);
       }
       unique.get(k).batch.push(r);
@@ -90,21 +118,25 @@ class Engine {
     show('Обработано',true);
     const worker=async()=>{
       while(!plan.stopped&&!api.stopped&&at<jobs.length){
-        const {k,batch}=jobs[at++],r=batch[0],t=r.track;
+        const {batch}=jobs[at++],r=batch[0],t=r.track;
         const wasMissing=C.missing(t).length>0;
         try{
           api.check();
           const hits=await api.search(t,opts.deep,s=>show('Пауза Яндекса · '+s+' с',true),opts.files&&r.exact>0);
           if(!Array.isArray(hits))throw Error('Некорректный результат поиска');
-          const kept=hits.filter(h=>C.sameSong(t,h)).map(compact);
-          api.diag?.search(hits.length,kept.length);
-          if(!C.missing(t).length&&!t.extraFailed){
-            cache.set(k,{time:Date.now(),hits:kept});
+          const partial=!t.durationMs;
+          const kept=hits.filter(h=>partial?C.forReview(t,h):C.sameSong(t,h)).map(compact);
+          api.diag?.search(hits.length,kept.length,partial);
+          if((!C.missing(t).length||partial&&t.title&&C.artist(t))&&!t.extraFailed){
+            const savedKey=key(t,!!opts.deep,r.flagged,r.report);
+            cache.set(savedKey,{time:Date.now(),hits:kept,partial});
             if(++changes%40===0)flush();
           }
           for(const item of batch){
             if(wasMissing&&!C.missing(t).length){
-              item.track={...t};plan.recovered++;
+              // Re-apply exact-file duration checks after recovery.
+              const restored=C.row({...item.old,track:{...t}},index);
+              Object.assign(item,restored);plan.recovered++;
             }
             process(item,kept);
           }
@@ -250,7 +282,7 @@ class Engine {
       if(!to.file) return to;
       if(problems.has(to.file.key)){
         r.beforeError=r.note;r.note=problems.get(to.file.key);r.failed=true;r.fileError=true;
-        if(r.prefer&&!r.manual&&r.choice==='file'&&r.hits.length===1&&C.isExplicit(r.hits[0])){
+        if(!r.review&&r.prefer&&!r.manual&&r.choice==='file'&&r.hits.length===1&&C.isExplicit(r.hits[0])){
           r.note+=' Взято издание из Яндекса.';fallback++;r.fallbackId=r.hits[0].id;return C.ref(r.hits[0]);
         }
       } else r.provider=providers.get(to.file.key)||r.provider;

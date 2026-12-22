@@ -102,6 +102,8 @@ function renderRows() {
   if(!plan)return;
   const term=$('find').value.toLowerCase().trim(), filter=$('filter').value;
   const visible=r=>({
+    failed:r.state==='error',untimed:!r.track.durationMs&&r.state!=='skipped',
+    review:r.review&&!!(r.hits.length||r.files.length),
     all:true,marked:!!r.feedback,used:r.choice!=='keep',hits:r.files.length||r.hits.length,
     suggested:r.suggested&&!r.manual,issues:r.state!=='checked'||r.failed,unmatched:r.state==='checked'&&!r.files.length&&!r.hits.length
   })[filter];
@@ -133,7 +135,11 @@ function renderRows() {
     if(why)left.append(el('small',why,'why'));
     const menu=el('select');menu.setAttribute('aria-label','Версия трека '+title.textContent);
     menu.add(opt('keep','Оставить как есть'));
-    for(const h of r.hits)menu.add(opt('id:'+h.id,(R.isExplicit(h)?'E · ':'Без метки · ')+(h.albums?.[0]?.title||h.title)+' · '+h.id));
+    for(const h of r.hits){
+      const seconds=Math.round(h.durationMs/1000);
+      const duration=r.review?Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')+' · ':'';
+      menu.add(opt('id:'+h.id,duration+(R.isExplicit(h)?'E · ':'Без метки · ')+(h.albums?.[0]?.title||h.title)+' · '+h.id));
+    }
     if(r.file && options().files){
       menu.add(opt('file','Авто · '+(r.exact||r.files.length)+' ист.'));
       for(const f of r.files)menu.add(opt('file:'+f.key,(f.format==='auto'?'Аудио':f.format.toUpperCase())+' · '+f.source+' · '+f.ref));
@@ -186,6 +192,8 @@ function counts(){
   if(p.index.sources)items.push('Каталоги '+p.index.sources.length+' из '+Catalog.sources.length);
   if(p.recovered)items.push('Данные восстановлены для '+p.recovered);
   if(p.partial)items.push('Неполные данные '+p.partial);
+  if(p.retained)items.push('Сохранено с прошлого прохода '+p.retained);
+  if(p.partialCached)items.push('Из кэша без длительности '+p.partialCached);
   if(p.elapsed!=null){
     const sec=Math.floor(p.elapsed/1000);
     items.push('Поиск '+(sec>=60?Math.floor(sec/60)+' мин ':'')+(sec%60)+' с');
@@ -236,14 +244,16 @@ function changed(event) {
 async function scan(auto=false,fresh=false) {
   if(busy||!account)return;
   busy=true;api.stopped=false;
-  clearView();refresh();
+  const resume=!fresh&&plan?.incomplete&&plan.src===$('src').value?plan:null;
+  if(resume)done=null;else clearView();
+  refresh();
   diag.reset('authorize',{...options(),fresh,automatic:auto});
   diag.checkpoint(plan,done,true);
   try {
     engine.put('last',config());
     await api.auth();
-    let index=new Map();
-    if(options().index){
+    let index=resume?.index||new Map();
+    if(options().index&&!resume){
       progress('Загружаю каталоги сообщества',0,1);
       diag.stage('catalog');
       index=await loadIndex(diag);
@@ -252,8 +262,9 @@ async function scan(auto=false,fresh=false) {
     api.check();
     diag.stage('metadata');
     const onUpdate=partial=>{plan=partial;diag.checkpoint(plan,done);summary();};
-    plan=await engine.analyze($('src').value,index,{...options(),fresh,onUpdate});
+    plan=await engine.analyze($('src').value,index,{...options(),fresh,onUpdate,resume});
     finishLog(api.stopped?'stopped':plan.incomplete||warning||plan.partial?'partial':'ok');
+    if(resume&&!plan.failures&&$('filter').value==='failed'){$('filter').value='all';page=0;}
     summary();showResult();
     if(auto&&!plan.incomplete&&!warning&&plan.rows.some(r=>r.choice!=='keep')) await save();
   }catch(e){error(e);}
@@ -261,11 +272,16 @@ async function scan(auto=false,fresh=false) {
 }
 function showResult(){
   const found=plan.rows.some(r=>r.choice!=='keep');
-  const label=plan.incomplete?(plan.stopped||'Есть ошибки поиска.')+' Нажми «Продолжить проверку». При сборке сейчас треки без выбранной замены сохранятся.':
+  const retry=plan.failures+plan.pending;
+  const review=plan.rows.filter(r=>r.review&&(r.hits.length||r.files.length)).length;
+  const hint=review?' Проверь фильтр «Только вручную» ('+review+'). Длительность оригинала неизвестна.':'';
+  const label=plan.incomplete?(plan.stopped||'Есть ошибки поиска.')+' Нажми «Продолжить проверку».'+
+    (retry?' Осталось проверить '+retry+' из '+plan.read+'.':'')+' Остальные результаты сохранятся.':
     plan.rows.some(r=>r.file)&&!options().files?'Найдены файлы. Для их использования включи «Аудио из баз».':
     found?'Проверь выбор и нажми «Собрать копию».':
+    review?'Автоматических замен нет.':
     'Однозначных замен нет. Проверь варианты в списке'+(!options().deep?' или включи расширенный поиск.':'.');
-  info(warning+label,warning||plan.incomplete?'bad':found?'good':'');
+  info(warning+label+hint,warning||plan.incomplete?'bad':found?'good':'');
 }
 async function save() {
   diag.stage('build');diag.checkpoint(plan,null,true);

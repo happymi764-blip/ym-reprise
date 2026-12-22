@@ -29,8 +29,12 @@ async function requestMusic(q) {
       const retryAfter=wait ? Math.max(0,Math.ceil(Number(wait)||((Date.parse(wait)-Date.now())/1000))) : 0;
       return {status:resp.status,retryAfter};
     }
-    const json=await resp.json();
+    let json;
+    try{json=await resp.json();}
+    catch(e){return {status:0,failure:e?.name==='SyntaxError'?'json':'body'};}
     if (json?.error) return {status:400};
     return {status:resp.status, data:json?.invocationInfo && 'result' in json ? json.result : json};
-  } catch { return {status:0}; }
+  } catch(e) {
+    return {status:0,failure:e?.name==='TimeoutError'?'timeout':e?.name==='AbortError'?'abort':'fetch'};
+  }
 }

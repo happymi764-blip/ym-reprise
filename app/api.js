@@ -47,11 +47,21 @@ class MusicApi {
       const start=Date.now();
       let result;
       try{result=await this.send('music',{q});return result;}
-      finally{this.diag?.http(path,result?.status,Date.now()-start);}
+      finally{this.diag?.http(path,result?.status,Date.now()-start,result?.failure);}
     };
     let result=await request();
-    if (method==='GET' && (result.status===0 || result.status>=500)) {
-      await this.pause(1200);this.check();if(this.diag)this.diag.retries++;result=await request();
+    const search=path.startsWith('search?');
+    // Retry only idempotent reads. All search attempts share the same paced queue.
+    const retryLimit=method!=='GET'?0:search?2:1;
+    for(let attempt=0;attempt<retryLimit;attempt++){
+      if(result.status!==0&&(attempt>0||!(result.status>=500)))break;
+      const delay=search&&result.status===0?(attempt?1600:450):1200;
+      if(result.retryAfter>0&&result.retryAfter*1000>delay)break;
+      await this.pause(delay);
+      this.check();
+      if(search)await this.slot();
+      if(this.diag)this.diag.retries++;
+      result=await request();
     }
     if (!(result.status>=200 && result.status<300)) throw Object.assign(httpError(result.status),{retryAfter:result.retryAfter});
     const d=result.data;
@@ -93,14 +103,17 @@ class MusicApi {
     R.refs(p);
     return p;
   }
-  async source(kind,progress=()=>{},index=new Map()){
+  async source(kind,progress=()=>{},index=new Map(),{resume,recent}={}){
     const p=await this.playlist(kind,true);
+    if(resume&&!R.same(R.refs(p),resume.rows.map(r=>r.old)))
+      throw Error('Исходный плейлист изменился. Нажми «Проверить заново без кэша».');
     const records=new Map();
-    const items=p.tracks||[];
+    const items=(p.tracks||[]).filter((_,i)=>!resume||['pending','error'].includes(resume.rows[i].state));
     for(const item of items){
       const key=R.ref(item).id;
-      const outer=item.track?R.normalize({...item,track:null}):{};
-      const t=R.normalize(item,records.get(key)||outer);
+      const outer=item.track&&(!item.track.id||R.id(item.track.id)===key)
+        ?R.normalize({...item,track:null},records.get(key)):records.get(key);
+      const t=R.normalize(item,outer);
       t.id=key;records.set(key,t);
     }
     const numeric=[...records.keys()].filter(id=>R.pos(id)&&records.get(id).type!=='podcast-episode');
@@ -110,13 +123,19 @@ class MusicApi {
     };
     const pending=()=>numeric.filter(needs);
     const initial=pending(),wanted=new Set(initial);
-    if(!initial.length)return p;
+    if(!initial.length){
+      for(const item of items){
+        const key=R.ref(item).id;
+        if(R.pos(key)&&R.missing(R.normalize(item)).length)item.track=records.get(key);
+      }
+      return p;
+    }
     const update=(entry,fallbackId)=>{
       const value=entry?.track||entry;
       if(!value)return;
       const key=R.id(value.id||entry?.id||fallbackId);
       if(!records.has(key)||!needs(key))return;
-      const before=records.get(key),after=R.normalize(value,before);
+      const before=records.get(key),after=R.normalize(entry,before);
       after.id=key;
       if(R.missing(after).length<=R.missing(before).length)records.set(key,after);
     };
@@ -140,9 +159,12 @@ class MusicApi {
       if(Array.isArray(list))for(const entry of list)update(entry);
       show();
     }
-    if(pending().length&&index.sources?.length){
+    // A cheap batch refresh can supply a newly available duration. Avoid repeating
+    // individual detail calls for recently searched cards still missing the same field.
+    const remaining=()=>pending().filter(key=>!recent?.(records.get(key)));
+    if(remaining().length&&index.sources?.length){
       const meta=await optional(readCatalogMetadata);
-      if(meta)for(const key of pending()){
+      if(meta)for(const key of remaining()){
         const info=meta.get(key);
         if(!info)continue;
         const before=records.get(key);
@@ -154,8 +176,8 @@ class MusicApi {
       }
       show();
     }
-    if(pending().length){
-      const ids=new Set(pending()),albums=new Map();
+    if(remaining().length){
+      const ids=new Set(remaining()),albums=new Map();
       for(const item of items){
         const {id,albumId}=R.ref(item);
         if(!ids.has(id))continue;
@@ -171,17 +193,31 @@ class MusicApi {
         for(const entry of list||[])update(entry);
         show();
       }
-      for(const id of pending()){
+      for(const id of remaining()){
         this.check();
+        if(!needs(id))continue;
         const detail=await optional(()=>this.fullInfo(id));
-        if(detail?.track?.id||detail?.id)update(detail);
+        const exact=item=>R.id(item?.track?.id??item?.id)===id;
+        if(exact(detail))update(detail);
+        for(const entry of [detail?.track?.matchedTrack,detail?.track?.substituted,
+          ...(Array.isArray(detail?.alsoInAlbums)?detail.alsoInAlbums:[])]){
+          if(needs(id)&&exact(entry))update(entry);
+        }
+        // A detail response sometimes supplies an album that the playlist lacked.
+        const album=records.get(id).albums?.[0]?.id;
+        if(needs(id)&&R.pos(album)&&!albums.has(String(album))){
+          albums.set(String(album),[id]);
+          const list=await optional(()=>this.albumTracks(album));
+          for(const item of list||[])update(item);
+        }
         show();
       }
     }
     let recovered=0;
     for(const item of items){
       const key=R.ref(item).id;
-      if(!R.pos(key)||!wanted.has(key)||(item.track||item).type==='podcast-episode')continue;
+      if(!R.pos(key)||(item.track||item).type==='podcast-episode')continue;
+      if(!wanted.has(key)&&!R.missing(R.normalize(item)).length)continue;
       const record=records.get(key);
       if(R.missing(R.normalize(item)).length&&!R.missing(record).length)recovered++;
       item.track=record;
@@ -200,7 +236,7 @@ class MusicApi {
       if (!Array.isArray(list)) throw Error('Нет данных о версиях треков.');
       for(const row of list){
         const t=row?.track||row;
-        if(t?.id)known.set(R.id(t.id),R.normalize(t));
+        if(t?.id)known.set(R.id(t.id),R.normalize(row));
       }
     }
     return known;
