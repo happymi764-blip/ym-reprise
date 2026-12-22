@@ -132,11 +132,11 @@ test('Detect server-side reordering before reporting success',async()=>{
   api.insert=async(k,r,i,t)=>write(k,r,i,[...t].reverse());
   await assert.rejects(engine.build(await engine.analyze(3,index,opts)),/Порядок/);
 });
-test('Transport ignores search when unmarked, expands on request, no unapproved file transfer',async()=>{
+test('Transport searches unmarked songs, expands on request, no unapproved file transfer',async()=>{
   const {api,engine,audio}=setup([regular]);
   let n=0;api.search=async()=>{n++;return [];};
-  await engine.analyze(3,new Map(),opts);assert.equal(n,0);
-  await engine.analyze(3,new Map(),{deep:true});assert.equal(n,1);assert.equal(audio.length,0);
+  await engine.analyze(3,new Map(),opts);assert.equal(n,1);
+  await engine.analyze(3,new Map(),{deep:true});assert.equal(n,2);assert.equal(audio.length,0);
 });
 test('POST is not retried after an ambiguous network failure',async()=>{
   let n=0;
@@ -156,4 +156,133 @@ test('Browser calls use session credentials only for the Yandex Music host',asyn
   assert.equal(init.credentials,'include');
   assert.equal(JSON.parse(init.body.get('diff'))[0].op,'insert');
   ctx.location.origin='https://passport.yandex.ru';await assert.rejects(api.auth());assert.equal(calls.length,2);
+});
+
+const Catalog=require('../app/catalog');
+function fullList(){
+  return Array.from({length:992},(_,i)=>({...regular,id:1000+i,title:'Песня '+i,contentWarning:i<206?null:'explicit'}));
+}
+test('Scan all 992 songs including 786 E marks, refresh, and preserve every position',async()=>{
+  const {engine,api}=setup(fullList());
+  const queries=[];
+  api.search=async t=>{queries.push(t.id);return [{...t,id:9000+Number(t.id),explicit:true}];};
+  const p=await engine.analyze(3,new Map(),opts);
+  assert.deepEqual([p.checked,p.read,p.failures,p.pending,p.skipped,p.cached],[992,992,0,0,0,0]);
+  assert.equal(queries.length,992);
+  assert.equal(p.rows.filter(r=>r.choice!=='keep').length,206);
+  assert.equal(p.rows.every(r=>r.hits.length===1),true);
+  const result=await engine.build(p);
+  assert.equal(result.pl.tracks.length,992);
+  assert.equal(result.pl.tracks.at(-1).id,'1991');
+  assert.equal((await engine.analyze(3,new Map(),opts)).cached,992);
+  assert.equal(queries.length,992);
+  assert.equal((await engine.analyze(3,new Map(),{fresh:true})).cached,0);
+  assert.equal(queries.length,1984);
+});
+test('Resume at the failed request after 206 successful checks without repeating them',async()=>{
+  const {engine,api}=setup(fullList());
+  let count=0;
+  api.search=async()=>{if(++count===207)throw Object.assign(Error(),{status:429});return [];};
+  const first=await engine.analyze(3,new Map(),opts);
+  assert.deepEqual([first.incomplete,first.checked,first.failures,first.pending],[true,206,1,785]);
+  const next=await engine.analyze(3,new Map(),opts);
+  assert.deepEqual([next.incomplete,next.checked,next.cached,count],[false,992,206,993]);
+});
+test('Separate isolated errors, user uploads, podcasts, and records with no metadata',async()=>{
+  const {engine,api}=setup([regular,{...regular,id:fileId},{...source,type:'podcast-episode'},source,{id:77}]);
+  api.search=async t=>{if(t.id==='3')throw Error();return [];};
+  const p=await engine.analyze(3,index,opts);
+  assert.deepEqual(p.rows.map(r=>r.state),['error','skipped','skipped','checked','skipped']);
+  assert.deepEqual([p.checked,p.failures,p.skipped,p.pending,p.read],[1,1,3,0,5]);
+});
+test('Normalize featured guests in titles or versions, keep separate mixes and artist ids distinct',()=>{
+  const q={...regular,artists:[...regular.artists,{name:'Solo',id:5},{name:'Sample-9',id:7}]};
+  const h={...regular,id:99,title:'Ещё песня (feat. SOLO & Sample 9)',explicit:true};
+  assert.equal(R.match(q,h),true);
+  assert.equal(R.match(q,{...h,title:regular.title,version:'ft. Solo, Sample-9'}),true);
+  assert.equal(R.match(q,{...h,version:'Remix'}),false);
+  assert.equal(R.match(q,{...h,title:'Ещё песня (feat. Solo)'}),false);
+  assert.equal(R.match(q,{...h,artists:[{id:457,name:'Тест'}]}),false);
+  assert.equal(R.match(q,{...h,title:'Ещё песня (feat. Guest & Sample-9)'}),false);
+});
+test('Tolerate a short extra intro for exact IDs only',()=>{
+  const t={...regular,durationMs:207980};
+  const file={...index.get('3'),ms:202189};
+  assert.equal(R.row(t,new Map([['3',[file]]])).file,file);
+  assert.equal(R.row(t,new Map([['3',[{...file,ms:180000}]]])).file,null);
+  assert.equal(R.tolerance(R.row(t,index),{ref:'4'}),5000);
+  assert.equal(R.tolerance(R.row({...t,durationMs:800000},index),file),12000);
+});
+test('Use metadata to find a different edition in the file index and require confirmation for E to E',()=>{
+  const row=R.row({...regular,id:7654,explicit:true},index);
+  R.decide(row,[regular],index,true);
+  assert.equal(row.file.ref,'3');assert.equal(row.choice,'keep');
+  assert.equal(R.choose({...row,track:{...row.track,contentWarning:'clean'}},true).choice,'file');
+  const clean=R.row(source,index);
+  const synthetic={...index.get('3'),ref:'600000000000000',ms:source.durationMs};
+  const mapped=Catalog.merge([[{file:synthetic,info:alt}]]);
+  assert.equal(mapped.size,0);
+  assert.equal(R.decide(clean,[],mapped,true).file,synthetic);
+});
+test('Try mirrors in order, allow a specific source, reuse the successful upload',async()=>{
+  const {engine}=setup([regular]);
+  const f=index.get('3'),second={...f,key:'second',source:'Backup',format:'flac'};
+  const multi=new Map([['3',[f,second]]]);
+  const attempts=[];
+  engine.audio=async({file})=>{attempts.push(file.key);if(file===f)throw Error('404');return 'tone';};
+  const p=await engine.analyze(3,multi,{files:true});
+  assert.equal((await engine.build(p)).changed,1);
+  assert.deepEqual(attempts,[f.key,'second']);
+  assert.equal(p.rows[0].provider,'Backup');
+  p.rows[0].choice='file:second';
+  assert.equal(R.selected(p.rows[0]).file,second);
+  assert.equal((await engine.build(p)).reused,true);
+  assert.equal(attempts.length,2);
+});
+test('Partial catalog outage still returns other sources. URLs are fixed and file paths validated',async()=>{
+  const idx=await Catalog.load(async url=>{
+    if(url===Catalog.sources[0].url)return doc();
+    if(url===Catalog.sources[8].url)return {tracks:[{id:'3',file:3},{id:'4',file:'../4'}]};
+    throw Error();
+  });
+  assert.equal(idx.failed.length,7);assert.equal(idx.get('3').length,2);assert(!idx.has('4'));
+  const urlTemplate='raw.githubusercontent.com/'+Catalog.sources[3].store+'/refs/heads/main/tracks/%%';
+  const files=Catalog.parse({sources:[{tracksStorages:[{urlTemplate,tracks:{3:'3.flac',4:'6.mp3',5:'../5.mp3'}}]}]},3);
+  assert.equal(files.length,1);assert.equal(files[0].file.format,'flac');
+});
+test('Truncated playlists retry compact ids, request metadata in chunks, never accept partial results',async()=>{
+  const api=new MusicApi(),data=fullList(),paths=[];api.uid='4';
+  api.call=async p=>{
+    paths.push(p);
+    if(p.startsWith('tracks?'))return p.split('=')[1].split(',').map(id=>data[+id-1000]);
+    return {kind:3,trackCount:992,tracks:p.includes('richTracks=true')?data.slice(0,206):data.map(t=>({id:t.id}))};
+  };
+  assert.equal((await api.source(3)).tracks[991].track.title,data[991].title);
+  assert.equal(paths.filter(p=>p.startsWith('tracks?')).length,13);
+  api.call=async p=>p.endsWith('likes/tracks')?{library:{tracks:data}}:{kind:3,trackCount:992,tracks:[]};
+  assert.equal((await api.source(3)).tracks.length,992);
+  api.call=async()=>({kind:3,trackCount:992,tracks:data.slice(0,206)});
+  await assert.rejects(api.source(3),/только часть/);
+});
+test('Throttled search waits, tries again and reads the second page',async()=>{
+  const paths=[],pauses=[];
+  const api=new MusicApi(async(_,{q})=>{
+    paths.push(q.path);
+    if(paths.length===1)return {status:429,retryAfter:18};
+    return {status:200,data:{tracks:{total:2,results:[q.path.includes('page=0')?source:alt]}}};
+  },async ms=>pauses.push(ms));
+  assert.equal((await api.search(source,true))[1].id,2);
+  assert.equal(pauses.filter(ms=>ms===1000).length,18);
+  assert.equal(paths.length,3);assert.match(paths[2],/page=1/);
+  api.send=async()=>({status:429,retryAfter:360});
+  await assert.rejects(api.search(source),e=>e.status===429);
+});
+test('Unlabelled editions are optional manual choices in extended mode only',()=>{
+  const clean=R.row(source,index),plain={...alt,id:76,contentWarning:null};
+  assert.equal(R.decide(clean,[plain],index,false).hits.length,0);
+  assert.equal(R.decide(clean,[plain],index,false,true).choice,'keep');
+  assert.equal(clean.hits.length,1);
+  assert.equal(R.decide(clean,[plain,alt],index,false,true).choice,'id:2');
+  assert.equal(clean.hits[0].id,2);
+  clean.choice='id:76';assert.equal(R.selected(clean).id,'76');
 });

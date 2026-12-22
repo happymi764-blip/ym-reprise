@@ -1,5 +1,6 @@
 /* Pure matching and playlist planning. No network, credentials or browser API. */
 'use strict';
+const Sources=typeof module!=='undefined'?require('./catalog.js'):Catalog;
 const Reprise = (() => {
   const pos = x => /^[1-9]\d{0,18}$/.test(String(x));
   const id = x => String(x ?? '').split(':')[0];
@@ -22,25 +23,8 @@ const Reprise = (() => {
   }
   const same = (a,b) => a.length === b.length && a.every((t,i)=>t.id === b[i]?.id);
   function parseIndex(doc) {
-    const items = new Map();
-    if (!Array.isArray(doc?.sources)) throw Error('Неизвестный формат списка замен.');
-    for (const part of doc.sources) {
-      for (const group of part.tracksStorages || []) {
-        const m = /^raw\.githubusercontent\.com\/fcensor-data\/FkCensorData_(\d{2,3})\/refs\/heads\/main\/tracks\/%%$/.exec(group.urlTemplate);
-        if (!m || !Array.isArray(group.trackIds)) continue;
-        for (const item of group.trackIds) {
-          const key = String(item?.id ?? item);
-          if (!pos(key)) continue;
-          const ms = Number(item.durationMs);
-          const v = pos(item.v) ? String(item.v) : '';
-          const path = 'fcensor-data/FkCensorData_'+m[1]+'/refs/heads/main/tracks/'+key;
-          items.set(key,{url:'https://raw.githubusercontent.com/'+path+(v?'?v='+v:''),
-            key:m[1]+'/'+key+'@'+v, ms:ms>0 && ms<3600000 ? ms : 0});
-        }
-      }
-    }
-    if (!items.size) throw Error('В списке замен нет подходящих записей.');
-    return items;
+    const index=Sources.merge([Sources.parse(doc)]);
+    return new Map([...index].map(([id,files])=>[id,files[0]]));
   }
   const cleanLabel = /(?:^|[^\p{L}\p{N}])(?:clean(?: version| edit)?|censored|без мата|без ненормативной лексики|с цензурой|цензурная версия|radio edit|радиоверсия)(?=$|[^\p{L}\p{N}])/iu;
   const explicitLabel = /(?:^|[^\p{L}\p{N}])(?:explicit(?: version)?|uncensored|dirty version|без цензуры|с матом)(?=$|[^\p{L}\p{N}])/iu;
@@ -53,39 +37,98 @@ const Reprise = (() => {
   const isClean = t => t.contentWarning==='clean' || cleanLabel.test(tag(t));
   const isExplicit = t => t.explicit===true || t.contentWarning==='explicit' || explicitLabel.test(tag(t));
   const artist = t => (t.artists||[]).map(a=>a.name || a.title).filter(Boolean).join(', ') || t.artist || '';
-  function identity(t) {
-    const version = strip('T - '+(t.version||''));
-    return norm(strip(t.title))+'|'+norm(version);
+  // Some releases list a guest in the title, others in the artists array.
+  function credits(t){
+    const guests=[];
+    const extract=(s)=>{
+      const raw=strip(s);
+      const m=raw.match(/^(?:(.*?)\s+)?(?:[([]\s*)?(?:feat(?:uring)?|ft)\.?\s+([^()[\]]+?)[)\]]?$/iu);
+      if(!m)return raw;
+      guests.push(...m[2].split(/\s*(?:,|&|\s+(?:и|x|and)\s+)\s*/iu));
+      return strip(m[1]);
+    };
+    const title=extract(t.title);
+    const version=extract(t.version);
+    return {title,guests,version:norm(strip('T - '+version))};
   }
-  function match(t, hit) {
-    if (!pos(hit?.id) || id(t.id)===id(hit.id) || hit.available===false || hit.availableForListening===false ||
-        hit.type==='podcast-episode' || !hit.title || !isExplicit(hit) || isClean(hit)) return false;
-    if (!t.durationMs || !hit.durationMs || Math.abs(t.durationMs-hit.durationMs)>3000 ||
-        identity(t)!==identity(hit) || !norm(strip(t.title))) return false;
-    const a=t.artists||[], b=hit.artists||[];
-    return a.length>0 && a.length===b.length && a.every((v,i)=>pos(v.id) && String(v.id)===String(b[i]?.id));
+  function sameSong(t,h) {
+    if(!t?.title || !h?.title || !Number.isFinite(+t.durationMs) || !(+t.durationMs>0) ||
+       !Number.isFinite(+h.durationMs) || !(+h.durationMs>0) || Math.abs(t.durationMs-h.durationMs)>3000)return false;
+    const a=credits(t),b=credits(h);
+    if(!norm(a.title)||norm(a.title)!==norm(b.title)||a.version!==b.version)return false;
+    const ids=x=>Array.isArray(x.artists)?x.artists.map(a=>String(a?.id)).sort():[];
+    const left=ids(t),right=ids(h);
+    if(!left.length||!right.length||!left.every(pos)||!right.every(pos))return false;
+    const equal=left.join('/')===right.join('/');
+    if(!a.guests.length&&!b.guests.length)return equal;
+    if(!equal && String(t.artists[0].id)!==String(h.artists[0].id))return false;
+    const names=(x,c)=>[...new Set([...x.artists.map(i=>i.name),...c.guests]
+      .map(n=>norm(n).replace(/ /g,'')))].sort();
+    const x=names(t,a),y=names(h,b);
+    if(!x.length||x.includes('')||x.join('/')!==y.join('/'))return false;
+    // A guest annotation may supply absent IDs, never override conflicting IDs.
+    return equal || left.every(i=>right.includes(i)) || right.every(i=>left.includes(i));
   }
-  function candidates(t, hits, index) {
+  function alternative(t, hit) {
+    return pos(hit?.id) && id(t.id)!==id(hit.id) && hit.available!==false &&
+      hit.availableForListening!==false && hit.type!=='podcast-episode' &&
+      !isClean(hit) && sameSong(t,hit);
+  }
+  const match=(t,hit)=>alternative(t,hit)&&isExplicit(hit);
+  function candidates(t,hits,index,includeUnmarked=false) {
     const seen=new Set();
     return hits.filter(h=>{
-      if (!match(t,h) || seen.has(id(h.id)) || index.has(id(h.id))) return false;
-      seen.add(id(h.id)); return true;
-    }).sort((x,y)=> Math.abs(t.durationMs-x.durationMs)-Math.abs(t.durationMs-y.durationMs));
+      if (!(includeUnmarked?alternative(t,h):match(t,h)) || seen.has(id(h.id)) || index.has(id(h.id))) return false;
+      seen.add(id(h.id));return true;
+    }).sort((x,y)=> Number(isExplicit(y))-Number(isExplicit(x)) ||
+      Math.abs(t.durationMs-x.durationMs)-Math.abs(t.durationMs-y.durationMs));
   }
-  function row(item, index) {
-    const track = item.track || item, old = ref(item), file=index.get(old.id);
-    const ok = !!file && (!file.ms || !track.durationMs || Math.abs(file.ms-track.durationMs)<=5000);
-    return {track,old,file:ok?file:null, flagged:!!file||isClean(track),
-      hits:[], choice:'keep', note:file&&!ok?'Другая длительность в базе':'', failed:false};
+  function tolerance(row,file) {
+    // Same numeric recording, different intro/outro. Keep other editions strict.
+    const ms=Number(row.track.durationMs||file.ms||0);
+    return file.ref===row.old.id
+      ? Math.min(12000,Math.max(5000,Math.round(ms*0.04))) : 5000;
   }
-  function decide(r, hits, index, allowFiles) {
-    r.hits = candidates(r.track,hits,index);
-    r.choice = r.hits.length===1 ? 'id:'+r.hits[0].id :
-      r.file && allowFiles ? 'file' : 'keep';
+  function row(item,index) {
+    const old=ref(item), track={...(item.track || item),id:old.id};
+    const direct=track.type==='podcast-episode'?[]:Sources.entries(index,old.id);
+    const files=direct.filter(f=>!f.ms||!track.durationMs||Math.abs(f.ms-track.durationMs)<=tolerance({old,track},f));
+    return {track,old,files,exact:files.length,file:files[0]||null,flagged:!!direct.length||isClean(track),
+      hits:[],choice:'keep',note:direct.length&&!files.length?'Другая длительность в базе':'',failed:false,
+      state:'pending',manual:false};
+  }
+  function decide(r,hits,index,allowFiles,deep=false) {
+    r.hits=candidates(r.track,hits,index,deep);
+    const found=r.files.slice(0,r.exact);
+    const add=f=>{
+      if(!found.some(v=>v.key===f.key) && (!f.ms||Math.abs(f.ms-r.track.durationMs)<=5000))found.push(f);
+    };
+    // A new pressing may have a different ID for the same recording.
+    if(Sources.plausible(r.old.id) && r.track.type!=='podcast-episode'){
+      for(const h of hits)if(sameSong(r.track,h))
+        for(const f of Sources.entries(index,id(h.id)))add(f);
+      for(const {file,info} of Sources.similar(index,r.track))if(sameSong(r.track,info))add(file);
+    }
+    r.files=found;r.file=found[0]||null;
+    r.related=!!r.file&&!r.exact;
+    return choose(r,allowFiles);
+  }
+  function choose(r,allowFiles){
+    const marked=r.hits.filter(isExplicit);
+    const reliable=r.flagged || !isExplicit(r.track) ||
+      (marked.length===1 && explicitLabel.test([marked[0].title,marked[0].version].join(' ')) &&
+       !explicitLabel.test([r.track.title,r.track.version].join(' ')));
+    const autoFile=allowFiles&&r.file&&(r.exact||isClean(r.track)&&new Set(r.files.map(f=>f.ref)).size===1);
+    // Two E marks alone cannot identify which recording was muted.
+    r.choice=autoFile?'file':reliable && marked.length===1?'id:'+marked[0].id:'keep';
     return r;
   }
   function selected(r) {
     if (r.choice==='file' && r.file) return {file:r.file};
+    if (r.choice.startsWith('file:')) {
+      const file=r.files.find(f=>'file:'+f.key===r.choice);
+      if(file)return {file};
+    }
     const track=r.hits.find(t=>r.choice==='id:'+t.id);
     return track?ref(track):r.old;
   }
@@ -117,6 +160,6 @@ const Reprise = (() => {
     }
     return cur;
   }
-  return {pos,id,validId,ref,refs,same,parseIndex,isClean,isExplicit,artist,strip,match,candidates,row,decide,selected,assertOutput,append};
+  return {pos,id,validId,ref,refs,same,parseIndex,isClean,isExplicit,artist,strip,credits,tolerance,sameSong,match,candidates,row,decide,choose,selected,assertOutput,append};
 })();
 if (typeof module!=='undefined') module.exports=Reprise;

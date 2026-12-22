@@ -8,34 +8,89 @@ class Engine {
   put(key,val){this.store.setItem('rp1.'+this.api.uid+'.'+key,JSON.stringify(val));}
   async analyze(src,index,opts) {
     const api=this.api;
-    this.progress('Читаю плейлист',0,1);
+    this.progress('Читаю весь плейлист',0,1);
     const pl=await api.source(src);
     const rows=(pl.tracks||[]).map(item=>C.row(item,index));
-    if (!rows.length) throw Error('В этом плейлисте нет треков.');
-    const want=r=> C.pos(r.old.id) && r.track.title && C.artist(r.track) &&
-      (r.flagged || opts.deep && !C.isExplicit(r.track)) && !(opts.files && r.file && !C.isClean(r.track));
-    const total=rows.filter(want).length;
-    let done=0,failures=0;
-    const cache=new Map();
-    for (const r of rows) {
-      api.check();
-      let hits=[];
-      if (want(r)) {
-        this.progress('Ищу другие издания',++done,total);
-        if(!cache.has(r.old.id)) {
-          if(done>1) await api.pause(400);
-          try {cache.set(r.old.id,await api.search(r.track));}
-          catch(e){
-            api.check();
-            if([401,403,429].includes(e.status) || ++failures>=3) throw e;
-            r.note='Поиск не ответил';r.failed=true;
-          }
+    if(!rows.length)throw Error('В этом плейлисте нет треков.');
+    const plan={src:String(src),name:String(src)==='3'?'Мне нравится':pl.title,rows,
+      failures:0,checked:0,cached:0,skipped:0,read:rows.length,stopped:'',index};
+    // One cache per account. Store only strictly matching candidates, never full search responses.
+    const cacheKey='search.2';
+    const old=opts.fresh?{}:this.get(cacheKey)||{};
+    const cache=new Map(),ttl=24*60*60*1000;
+    const compact=t=>({id:String(t.id),title:t.title,version:t.version,explicit:t.explicit,
+      contentWarning:t.contentWarning,durationMs:t.durationMs,available:t.available,availableForListening:t.availableForListening,
+      type:t.type,artists:(t.artists||[]).map(a=>({id:a.id,name:a.name})),
+      albums:(t.albums||[]).slice(0,1).map(a=>({id:a.id,title:a.title,version:a.version}))});
+    const flush=()=>{
+      try {
+        const merged=Object.entries(old).filter(([k,v])=>!cache.has(k)&&Date.now()-v.time<ttl);
+        let used=0;
+        const out=Object.create(null);
+        for(const [k,v] of [...cache,...merged]){
+          const size=k.length+JSON.stringify(v).length;
+          if(used+size>2800000)continue;
+          out[k]=v;used+=size;
         }
-        hits=cache.get(r.old.id)||[];
+        this.put(cacheKey,out);
+      }catch{plan.noCache=true;}
+    };
+    let requests=0,consecutive=0,visited=0;
+    const show=(label='Обработано')=>{
+      this.progress(label,visited,rows.length);
+      if(visited%10===0 || visited===rows.length){
+        plan.pending=rows.length-visited;
+        opts.onUpdate?.(plan);
       }
-      C.decide(r,hits,index,opts.files);
+    };
+    // Row discovery from the indexes is complete before running an online search.
+    for(const r of rows)C.decide(r,[],index,opts.files);
+    show();
+    for(const r of rows){
+      if(api.stopped){plan.stopped='Остановлено пользователем.';break;}
+      const t=r.track;
+      if(!C.pos(r.old.id) || !t.title || !C.artist(t) || !t.durationMs || t.type==='podcast-episode'){
+        r.state='skipped';plan.skipped++;
+        r.note=!C.pos(r.old.id)?'Личная загрузка. Сохранена как есть.':
+          t.type==='podcast-episode'?'Подкаст. Сохранён как есть.':'Не хватает данных для сравнения изданий.';
+        visited++;show();continue;
+      }
+      const k=JSON.stringify([r.old.id,t.title,t.version,t.durationMs,t.artists?.map(a=>a.id),
+        !!opts.deep,!!r.flagged]);
+      const saved=cache.get(k)||old[k];
+      try {
+        let hits;
+        if(saved && Date.now()-saved.time<ttl && Array.isArray(saved.hits)){
+          hits=saved.hits;plan.cached++;cache.set(k,saved);
+        }else{
+          if(requests++)await api.pause(450);
+          api.check();
+          hits=await api.search(t,opts.deep,secs=>show('Пауза Яндекса · '+secs+' с'));
+          if(!Array.isArray(hits))throw Error('Некорректный результат поиска');
+          hits=hits.filter(h=>C.sameSong(t,h)).map(compact);
+          cache.set(k,{time:Date.now(),hits});
+          if(cache.size%25===0)flush();
+        }
+        C.decide(r,hits,index,opts.files,opts.deep);
+        r.state='checked';plan.checked++;consecutive=0;
+      }catch(e){
+        if(api.stopped){plan.stopped='Остановлено пользователем.';break;}
+        r.state='error';r.failed=true;
+        r.note='Не удалось проверить в Яндексе'+(e.status?' · HTTP '+e.status:'');
+        plan.failures++;consecutive++;
+        if([401,403,429].includes(e.status)||consecutive>=5){
+          plan.stopped=e.status===429?'Яндекс ограничил частоту запросов.':
+            [401,403].includes(e.status)?'Проверь вход в Яндекс.':'Пять ошибок подряд. Проверь связь.';
+          visited++;show();break;
+        }
+      }
+      visited++;show();
+      if(visited%50===0)await api.pause(1);
     }
-    return {src:String(src),name:String(src)==='3'?'Мне нравится':pl.title,rows,failures};
+    flush();
+    plan.pending=rows.filter(r=>r.state==='pending').length;
+    plan.incomplete=!!(plan.pending || plan.failures || plan.stopped);
+    return plan;
   }
   async existing(kind,src) {
     if(!kind) return null;
@@ -46,48 +101,66 @@ class Engine {
     return pl;
   }
   async filesFor(plan) {
-    const {api}=this, {src,rows}=plan;
-    const need=new Map(rows.filter(r=>r.choice==='file' && r.file).map(r=>[r.file.key,r]));
+    const {api}=this,{src,rows}=plan;
+    const need=new Map();
+    for(const r of rows){
+      if(r.fileError){r.failed=r.state==='error';r.note=r.beforeError;r.fileError=false;}
+      r.provider='';
+      const file=C.selected(r).file;
+      if(file && !need.has(file.key))need.set(file.key,{r,file});
+    }
     const ready=new Map(), problems=new Map();
-    if(!need.size) return {ready,problems};
+    if(!need.size)return {ready,problems};
     let folder=await this.existing(this.get('folder'),src);
-    let known=this.get('files')||{};
+    const known=this.get('files')||{};
     const present=new Set(folder?C.refs(folder).map(t=>t.id):[]);
     const pendingFiles=new Map();
     let count=0;
-    for(const [key,r] of need){
-      this.progress('Проверяю и загружаю файлы',++count,need.size);
+    for(const [key,{r,file}] of need){
+      this.progress('Проверяю файлы',++count,need.size);
       api.check();
-      if(known[key] && present.has(known[key])) {pendingFiles.set(key,known[key]);continue;}
-      let b64;
-      try{b64=await this.audio(r);}
-      catch(e){problems.set(key,e.message||'Файл недоступен');continue;}
+      const pool=r.choice==='file' ? (r.exact?r.files.slice(0,r.exact):r.files) : [file];
+      const reuse=pool.find(f=>known[f.key] && present.has(known[f.key]));
+      if(reuse){
+        pendingFiles.set(key,known[reuse.key]);r.provider=reuse.source;continue;
+      }
+      let payload,chosen,reason;
+      for(const f of pool){
+        this.progress('Загрузка · '+f.source,count,need.size);
+        api.check();
+        try{payload=await this.audio({...r,file:f});chosen=f;break;}
+        catch(e){reason=e.message||'Источник недоступен';}
+      }
       api.check();
+      if(!chosen){problems.set(key,'Файлы недоступны ('+pool.length+'). '+reason);continue;}
       if(!folder) {
         folder=await api.create('Reprise · Файлы',src);
         this.put('folder',folder.kind);
       }
-      const id=await api.upload(folder.kind,r,b64);
-      known[key]=id;this.put('files',known);
-      pendingFiles.set(key,id);
+      try {
+        const id=await api.upload(folder.kind,{...r,file:chosen},payload);
+        known[chosen.key]=id;this.put('files',known);
+        pendingFiles.set(key,id);r.provider=chosen.source;
+      }catch(e){
+        api.check();
+        if([401,403,429].includes(e.status))throw e;
+        problems.set(key,'Не удалось подтвердить загрузку в Яндекс.');
+      }
       await api.pause(450);
     }
-    // Never insert a file until the music service has finished processing it.
     for(let attempt=0;pendingFiles.size && attempt<15;attempt++) {
-      if(attempt) await api.pause(2200);
+      if(attempt)await api.pause(2200);
       api.check();
       this.progress('Яндекс обрабатывает аудио',need.size-pendingFiles.size,need.size);
       const tracks=await api.tracks([...pendingFiles.values()]);
       for(const [key,id] of pendingFiles){
         const t=tracks.get(id);
-        if(!t|| t.state==='processing'||t.available===false || t.availableForListening===false)continue;
-        if(!t.durationMs)continue;
-        const r=need.get(key);
-        const oldDuration=r.track.durationMs||r.file.ms;
-        if(Math.abs(t.durationMs-oldDuration)>5000) problems.set(key,'Длительность после загрузки не совпала');
+        if(!t||t.state==='processing'||t.available===false||t.availableForListening===false||!t.durationMs)continue;
+        const {r,file}=need.get(key);
+        if(Math.abs(t.durationMs-(r.track.durationMs||file.ms))>C.tolerance(r,file))problems.set(key,'Длительность после загрузки не совпала');
         else {
           if(!present.has(id)) {
-            try {await api.tag(id,r.track);}
+            try{await api.tag(id,r.track);}
             catch(e){api.check();if([401,403,429].includes(e.status))throw e;r.note='Теги файла оставлены как есть';}
           }
           ready.set(key,{id});
@@ -95,7 +168,7 @@ class Engine {
         pendingFiles.delete(key);
       }
     }
-    for(const [key] of pendingFiles) problems.set(key,'Яндекс ещё не обработал файл');
+    for(const [key] of pendingFiles)problems.set(key,'Яндекс ещё не обработал файл');
     return {ready,problems};
   }
   async build(plan) {
@@ -111,7 +184,9 @@ class Engine {
     const want=rows.map(r=>{
       const to=C.selected(r);
       if(!to.file) return to;
-      if(problems.has(to.file.key)){r.note=problems.get(to.file.key);r.failed=true;}
+      if(problems.has(to.file.key)){
+        r.beforeError=r.note;r.note=problems.get(to.file.key);r.failed=true;r.fileError=true;
+      } else r.provider=rows.find(x=>x.provider && C.selected(x).file?.key===to.file.key)?.provider||r.provider;
       return ready.get(to.file.key)||r.old;
     });
     const changed=want.reduce((n,t,i)=>n+(t.id!==before[i].id?1:0),0);

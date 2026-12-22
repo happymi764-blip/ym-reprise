@@ -19,7 +19,11 @@ async function requestMusic(q) {
   }
   try {
     const resp=await fetch('https://api.music.yandex.ru/'+q.path,init);
-    if (!resp.ok) return {status:resp.status};
+    if (!resp.ok) {
+      const wait=resp.headers?.get('Retry-After');
+      const retryAfter=wait ? Math.max(0,Math.ceil(Number(wait)||((Date.parse(wait)-Date.now())/1000))) : 0;
+      return {status:resp.status,retryAfter};
+    }
     const json=await resp.json();
     if (json?.error) return {status:400};
     return {status:resp.status, data:json?.invocationInfo && 'result' in json ? json.result : json};

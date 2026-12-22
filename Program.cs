@@ -13,7 +13,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
-[assembly: System.Reflection.AssemblyVersion("0.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.2.0.0")]
 [assembly: System.Reflection.AssemblyTitle("Reprise")]
 
 internal static class Program {
@@ -37,10 +37,12 @@ internal sealed class RepriseWindow : Form {
     readonly Label address = new Label { Dock=DockStyle.Fill,ForeColor=Color.White,TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true };
     readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength=45000000, RecursionLimit=50 };
     readonly Dictionary<string,int> pending=new Dictionary<string,int>();
+    const int MaxAudio=96*1024*1024;
+    MemoryStream staged;
     string bridge;
     bool ready;
     static readonly HttpClient upload = new HttpClient(new HttpClientHandler { AllowAutoRedirect=false, UseCookies=false, UseDefaultCredentials=false })
-        { Timeout=TimeSpan.FromSeconds(135), MaxResponseContentBufferSize=1048576 };
+        { Timeout=TimeSpan.FromSeconds(160), MaxResponseContentBufferSize=1048576 };
     public RepriseWindow() {
         Text="Reprise   /   Версии треков";
         StartPosition=FormStartPosition.CenterScreen;
@@ -131,7 +133,7 @@ internal sealed class RepriseWindow : Form {
         } catch { /* Non-Reprise page messages are ignored. */ }
     }
     static bool ValidRequest(string path,string verb) {
-        if(verb=="GET")return Regex.IsMatch(path,@"\A(?:account/status|users/\d+/playlists/(?:list|\d+\?richTracks=(?:true|false)&_t=\d+)|tracks\?track-ids=[0-9a-fA-F,\-]+|search\?text=[a-zA-Z0-9_.%*+\-]*&type=track&page=0&nocorrect=true)\z");
+        if(verb=="GET")return Regex.IsMatch(path,@"\A(?:account/status|users/\d+/likes/tracks|users/\d+/playlists/(?:list|\d+\?richTracks=(?:true|false)&_t=\d+)|tracks\?track-ids=[0-9a-fA-F,\-]+|search\?text=[a-zA-Z0-9_.%*+\-]*&type=track&page=[01]&nocorrect=true)\z");
         return verb=="POST" && Regex.IsMatch(path,@"\A(?:users/\d+/playlists/(?:create|\d{4,}/change-relative)|loader/upload-url\?uid=\d+&playlist-id=\d+%3A\d{4,}&path=[a-zA-Z0-9_.%*+\-]+|ugc/tracks/[a-fA-F0-9\-]{36}/change)\z");
     }
     async void ReceiveUi(object sender,CoreWebView2WebMessageReceivedEventArgs e) {
@@ -166,8 +168,21 @@ internal sealed class RepriseWindow : Form {
                     await Task.Delay(48000);
                     if(pending.Remove(ticket))Reply(new{id,status=0});
                     break;
+                case "part":
+                    int offset=(int)msg["offset"];
+                    var part=Convert.FromBase64String((string)msg["base64"]);
+                    if(offset==0){staged?.Dispose();staged=new MemoryStream();}
+                    if(staged==null || staged.Length!=offset || part.Length==0 || part.Length>1048576 ||
+                       staged.Length+part.Length>MaxAudio) throw new InvalidDataException();
+                    staged.Write(part,0,part.Length);
+                    Reply(new{id});break;
+                case "discard":
+                    staged?.Dispose();staged=null;
+                    Reply(new{id});break;
                 case "upload":
-                    await UploadFile((string)msg["address"],(string)msg["name"],(string)msg["base64"]);
+                    if(staged==null || staged.Length!=(int)msg["length"]) throw new InvalidDataException();
+                    var stream=staged;staged=null;
+                    using(stream) await UploadFile((string)msg["address"],(string)msg["name"],stream);
                     Reply(new{id});break;
                 default:throw new ArgumentException();
             }
@@ -175,18 +190,20 @@ internal sealed class RepriseWindow : Form {
             Reply(new{id,error="Операция не завершена. Проверь подключение, формат данных и доступ к Яндексу."});
         }
     }
-    static async Task UploadFile(string target,string name,string data) {
+    static async Task UploadFile(string target,string name,MemoryStream data) {
         var u=new Uri(target,UriKind.Absolute);
         if (u.Scheme!="https" || !(u.IsDefaultPort || u.Port==8443) || !u.IdnHost.EndsWith(".music.yandex.ru",StringComparison.Ordinal) ||
            !u.AbsolutePath.StartsWith("/upload-target/",StringComparison.Ordinal) || u.UserInfo.Length!=0 ||
-           data.Length>33554432 || name.Length>150 || name.IndexOfAny(Path.GetInvalidFileNameChars())>=0)
+           data.Length>MaxAudio || data.Length<256 || name.Length>150 || name.IndexOfAny(Path.GetInvalidFileNameChars())>=0)
             throw new ArgumentException();
-        var bytes=Convert.FromBase64String(data);
-        if(bytes.Length<256 || !(bytes[0]==73 && bytes[1]==68 && bytes[2]==51 || bytes[0]==255 && (bytes[1]&224)==224))
-            throw new InvalidDataException();
+        var bytes=data.GetBuffer();
+        bool flac=bytes[0]==102 && bytes[1]==76 && bytes[2]==97 && bytes[3]==67;
+        bool mp3=bytes[0]==73 && bytes[1]==68 && bytes[2]==51 || bytes[0]==255 && (bytes[1]&224)==224;
+        if(!(flac && name.EndsWith(".flac",StringComparison.OrdinalIgnoreCase) ||
+             mp3 && name.EndsWith(".mp3",StringComparison.OrdinalIgnoreCase))) throw new InvalidDataException();
         using(var form=new MultipartFormDataContent()) {
-            var file=new ByteArrayContent(bytes);
-            file.Headers.ContentType=new MediaTypeHeaderValue("audio/mpeg");
+            var file=new ByteArrayContent(bytes,0,(int)data.Length);
+            file.Headers.ContentType=new MediaTypeHeaderValue(flac?"audio/flac":"audio/mpeg");
             form.Add(file,"file",name);
             using(var result=await upload.PostAsync(u,form)) result.EnsureSuccessStatusCode();
         }

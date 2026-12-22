@@ -4,6 +4,8 @@ process.chdir(path.resolve(__dirname,'..'));
 const tmp=fsTemp();
 function fsTemp(){return require('fs').mkdtempSync(path.join(os.tmpdir(),'reprise-'));}
 cp.execFileSync('ffmpeg',['-loglevel','error','-f','lavfi','-i','sine=frequency=500:duration=2','-codec:a','libmp3lame','-q:a','3',path.join(tmp,'tone.mp3')]);
+cp.execFileSync('ffmpeg',['-loglevel','error','-f','lavfi','-i','sine=frequency=500:duration=2','-codec:a','flac',path.join(tmp,'tone.flac')]);
+const Catalog=require('../app/catalog');
 const fs=require('fs'),assert=require('assert/strict');
 (async()=>{
   const browser=await chromium.launch({executablePath:process.env.REPRISE_CHROMIUM || undefined});
@@ -20,7 +22,7 @@ const fs=require('fs'),assert=require('assert/strict');
       'Тишина':[track(18,'Тишина','Контур',{explicit:true}),track(19,'Тишина','Контур',{explicit:true})]};
     const playlists={3:{kind:3,owner:user,title:'Мне нравится',revision:1,tracks:src}};
     const key='00000000-1111-2222-3333-444444444444';
-    let logged=false,folder;
+    let throttle=false,logged=false,folder,payload=Buffer.alloc(0);
     page.on('pageerror',e=>errs.push(e.message));
     page.on('console',msg=>{if(msg.type()==='error')console.log(msg.text());});
     await page.route('**/*',async route=>{
@@ -28,17 +30,31 @@ const fs=require('fs'),assert=require('assert/strict');
       if(url.hostname==='app.reprise.invalid')return route.fulfill({path:'./app'+url.pathname});
       if(url.hostname==='raw.githubusercontent.com'){
         const headers={'access-control-allow-origin':'*'};
-        if(url.pathname.endsWith('.json'))return route.fulfill({headers,json:{sources:[{tracksStorages:[{
-          urlTemplate:'raw.githubusercontent.com/fcensor-data/FkCensorData_01/refs/heads/main/tracks/%%',trackIds:[25168291]}]}]}});
+        if(url.pathname.endsWith('.json')){
+          const n=Catalog.sources.findIndex(s=>s.url===url.href);
+          assert(n>=0);
+          const spec=Catalog.sources[n];
+          if(n===8)return route.fulfill({headers,json:{tracks:[{id:25168291,file:25168291}]}});
+          const urlTemplate='raw.githubusercontent.com/'+spec.store+(n?'':'_01')+'/refs/heads/main/tracks/%%'+(n===5?'.mp3':'');
+          return route.fulfill({headers,json:{sources:[{tracksStorages:[{urlTemplate,trackIds:[25168291]}]}]}});
+        }
         if(url.pathname.endsWith('25168291'))return route.fulfill({headers,path:path.join(tmp,'tone.mp3')});
       }
       return route.abort();
     });
-    await page.exposeFunction('mock',async({op,q,id,base64})=>{
+    await page.exposeFunction('mock',async({op,q,id,base64,offset,length})=>{
       const result=data=>({id,reply:{status:200,data}});
       if(op==='login'||op==='open')return {id};
+      if(op==='discard'){payload=Buffer.alloc(0);return {id};}
+      if(op==='part'){
+        assert.equal(payload.length,offset);
+        const part=Buffer.from(base64,'base64');assert(part.length<=1048576);
+        payload=Buffer.concat([payload,part]);return {id};
+      }
       if(op==='upload'){
-        assert.equal(base64,fs.readFileSync(path.join(tmp,'tone.mp3')).toString('base64'));folder.tracks.push({id:key});
+        assert.equal(payload.length,length);
+        assert.deepEqual(payload,fs.readFileSync(path.join(tmp,'tone.mp3')));
+        payload=Buffer.alloc(0);folder.tracks.push({id:key});
         return {id};
       }
       calls.push(q.path);
@@ -55,6 +71,9 @@ const fs=require('fs'),assert=require('assert/strict');
         list.tracks.splice(diff.at,0,...diff.tracks);list.revision++;return result(list);
       }
       if(p.startsWith('/users/'))return result(playlists[parts[4]]);
+      if(p==='/search' && throttle && url.searchParams.get('text').includes('Письма')){
+        throttle=false;return {id,reply:{status:429,retryAfter:200}};
+      }
       if(p==='/search')return result({tracks:{results:Object.entries(versions).find(([key])=>url.searchParams.get('text').includes(key))?.[1]||[]}});
       if(p==='/loader/upload-url'){folder=playlists[url.searchParams.get('playlist-id').split(':')[1]];return result({'ugc-track-id':key,'post-target':'https://music-loader.music.yandex.ru/upload-target/demo'});}
       if(p==='/tracks')return result([{id:key,available:true,durationMs:2000}]);
@@ -72,23 +91,66 @@ const fs=require('fs'),assert=require('assert/strict');
     page.setDefaultTimeout(8000);
     await page.waitForFunction(()=>document.querySelector('#message').textContent.includes('нужен вход'));
     await page.screenshot({path:path.join(tmp,'start.png')});
+    const flac=fs.readFileSync(path.join(tmp,'tone.flac')).toString('base64');
+    const checks=await page.evaluate(async raw=>{
+      const blob=new Blob([Uint8Array.from(atob(raw),v=>v.charCodeAt(0))]);
+      const test=async(format,ms)=>{
+        try{await checkAudio(blob,{old:{id:'1'},track:{durationMs:ms},file:{ref:'1',format}});return true;}
+        catch{return false;}
+      };
+      return [await test('flac',2000),await test('mp3',2000),await test('flac',30000)];
+    },flac);
+    assert.deepEqual(checks,[true,false,false]);
     logged=true;
     await page.evaluate(()=>window.reply({event:'return'}));
     await page.waitForFunction(()=>!document.querySelector('#build').disabled);
     assert.equal(await page.textContent('#selected'),'1');
     await page.screenshot({path:path.join(tmp,'scan.png')});
-    await page.check('#files');await page.click('#scan');
+    assert.equal(await page.textContent('#total'),'4 / 4');
+    assert.match(await page.textContent('#sub'),/9 из 9/);
+    assert.equal(await page.locator('.row').count(),4);
+    await page.selectOption('#filter','unmatched');assert.equal(await page.locator('.row').count(),1);
+    await page.selectOption('#filter','all');
+    assert.equal(calls.filter(p=>p.startsWith('search?')).length,4);
+    await page.check('#files');
+    assert.equal(await page.textContent('#selected'),'2');
+    await page.click('#scan');
     await page.waitForFunction(()=>document.querySelector('#selected').textContent==='2'&&!document.querySelector('#build').disabled);
+    assert.equal(calls.filter(p=>p.startsWith('search?')).length,4);
+    assert.match(await page.textContent('#sub'),/Из кэша 4/);
     await page.click('#build');
     await page.waitForSelector('#open');
     assert.deepEqual(playlists[1002].tracks.map(t=>t.id),['8',key,'4','6']);
     await page.screenshot({path:path.join(tmp,'done.png')});
+    if(process.env.REPRISE_SCREENSHOT)fs.copyFileSync(path.join(tmp,'done.png'),process.env.REPRISE_SCREENSHOT);
     await page.check('#auto');
     await page.reload();
     await page.waitForSelector('#open');
     assert.equal(calls.filter(p=>p.endsWith('/create')).length,2);
     assert.match(await page.textContent('#message'),/уже актуальна/);
     assert.equal(playlists[3].revision,1);
+    throttle=true;
+    await page.click('#fresh');
+    await page.waitForFunction(()=>!document.querySelector('#scan').disabled && document.querySelector('#scan').textContent.includes('Продолжить'));
+    assert.equal(await page.textContent('#total'),'1 / 4');
+    await page.selectOption('#filter','issues');
+    assert.equal(await page.locator('.row').count(),3);
+    await page.click('#scan');
+    await page.waitForFunction(()=>!document.querySelector('#scan').disabled && document.querySelector('#total').textContent==='4 / 4');
+    assert.match(await page.textContent('#sub'),/Из кэша 1/);
+    assert.equal(calls.filter(p=>p.endsWith('/create')).length,2);
+    const summary=await page.evaluate(async()=>{
+      const chunks=[];
+      const api=new MusicApi(async(op,m)=>{
+        if(op==='music')return {status:200,data:{'ugc-track-id':'44444444-1111-2222-3333-444444444444','post-target':'https://music-loader.music.yandex.ru/upload-target/demo'}};
+        if(op==='part')chunks.push([m.offset,atob(m.base64).length]);
+        if(op==='upload')chunks.push([m.name,m.length]);
+      });
+      api.uid='44';
+      await api.upload('1234',{track:{artist:'A',title:'B'},file:{format:'flac'}},new Blob([new Uint8Array(2097252)]));
+      return chunks;
+    });
+    assert.deepEqual(summary,[[0,1048576],[1048576,1048576],[2097152,100],['A - B.flac',2097252]]);
     assert.deepEqual(errs,[]);
     console.log('UI passed. Requests:',calls.length,'playlist ids:',Object.keys(playlists));
   }finally{await browser.close();fs.rmSync(tmp,{recursive:true,force:true});}
