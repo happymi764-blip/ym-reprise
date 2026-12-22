@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src blob:; connect-src https://raw.githubusercontent.com; base-uri 'none'; form-action 'none'; frame-src 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Reprise</title>
+<link rel="stylesheet" href="ui.css">
+<script defer src="core.js"></script>
+<script defer src="api.js"></script>
+<script defer src="engine.js"></script>
+<script defer src="ui.js"></script>
+</head>
+<body>
+<header>
+  <div class="logo"><svg width="39" height="39" viewBox="0 0 40 40" aria-hidden="true"><rect x="0" y="0" width="40" height="40" rx="12" fill="#c5f578"/><path d="M8 18v5m6-11v16m6-20v24m6-19v14m6-10v6" stroke="#19211b" stroke-linecap="round" stroke-width="3"/></svg>Reprise</div>
+  <span class="muted">Яндекс Музыка</span>
+  <button id="login">Войти в Яндекс Музыку</button>
+</header>
+<main>
+  <aside>
+    <h2>Источник</h2>
+    <label class="field" for="src">Плейлист</label>
+    <select id="src" disabled><option value="3">Мне нравится</option></select>
+    <h2>Поиск версий</h2>
+    <label class="opt"><input type="checkbox" id="index" checked><span>Список сообщества<small>Сверить ID с FkCensorData. Список целиком загружается с GitHub.</small></span></label>
+    <label class="opt"><input type="checkbox" id="files"><span>Аудио из базы<small>При сборке скачать выбранные MP3 с GitHub и загрузить в «Reprise · Файлы». GitHub увидит ID этих треков. Включай, если у тебя есть права на их использование.</small></span></label>
+    <label class="opt"><input type="checkbox" id="deep"><span>Расширенный поиск<small>Проверять также треки без метки E. Чем больше треков, тем дольше поиск.</small></span></label>
+    <button class="scan" id="scan" disabled>Проверить плейлист</button>
+    <label class="opt" id="autoBox"><input type="checkbox" id="auto" disabled><span>Собирать при запуске<small id="autoHelp">Станет доступно после первой сборки. Работает с выбранным плейлистом.</small></span></label>
+  </aside>
+  <section>
+    <div class="head">
+      <div class="eyebrow" id="kicker">ЛИЧНАЯ КОЛЛЕКЦИЯ</div>
+      <h1 id="title">Другие версии треков</h1>
+      <p id="sub">Собери приватную копию плейлиста. Исходный порядок и лайки сохранятся.</p>
+      <div class="stats" id="stats" hidden>
+        <div><b id="total">0</b><small>Всего треков</small></div>
+        <div><b id="flagged">0</b><small>Есть признаки замены</small></div>
+        <div><b id="selected">0</b><small>Выбрано</small></div>
+      </div>
+    </div>
+    <div class="status" id="status" role="status"><span id="message">Подключаюсь к Яндекс Музыке…</span><progress id="meter"></progress></div>
+    <div class="intro" id="intro">
+      <div class="art" aria-hidden="true"><div class="disc"><span></span></div><div class="bars"></div></div>
+      <h3>Музыка на всех устройствах</h3>
+      <p>Войди через Яндекс и вернись в Reprise. Выбери плейлист или оставь «Мне нравится». Программа покажет найденные версии перед первой сборкой.</p>
+      <button id="signin" class="primary">Открыть Яндекс Музыку</button>
+    </div>
+    <div class="results" id="results" hidden>
+      <div class="tools">
+        <input id="find" type="search" placeholder="Поиск по названию или артисту" aria-label="Поиск по названию или артисту">
+        <select id="filter" aria-label="Показать треки"><option value="hits">С вариантами</option><option value="used">Выбранные</option><option value="all">Все треки</option></select>
+      </div>
+      <div id="rows"></div>
+      <div id="pager" hidden><button id="prev">Назад</button><span id="page"></span><button id="next">Дальше</button></div>
+    </div>
+    <footer>
+      <small id="note">Версия определяется по ID и метаданным. Метка E сама по себе не гарантирует отсутствие цензуры.</small>
+      <button id="stop" hidden>Остановить</button>
+      <button id="open" class="primary" hidden>Открыть плейлист</button>
+      <button id="build" class="primary" disabled>Собрать копию</button>
+    </footer>
+  </section>
+</main>
+</body></html>

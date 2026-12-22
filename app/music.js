@@ -1,0 +1,27 @@
+// Runs inside the normal music.yandex.ru page. The browser handles sign-in.
+async function requestMusic(q) {
+  if (location.origin !== 'https://music.yandex.ru') return {status:401};
+  const headers={
+    'accept':'application/json',
+    'X-Requested-With':'XMLHttpRequest',
+    'X-Retpath-Y':'https://music.yandex.ru/',
+    'X-Request-Id':crypto.randomUUID(),
+    'X-Yandex-Music-Client':'YandexMusicWebNext/1.0.0',
+    'X-Yandex-Music-Without-Invocation-Info':'1'
+  };
+  const init={method:q.method,headers,credentials:'include',redirect:'error',
+    cache:'no-store',signal:AbortSignal.timeout(35000)};
+  if (q.body!==null && q.method==='POST') {
+    if(q.format==='json') {
+      headers['Content-Type']='application/json';
+      init.body=JSON.stringify(q.body);
+    } else init.body=new URLSearchParams(q.body);
+  }
+  try {
+    const resp=await fetch('https://api.music.yandex.ru/'+q.path,init);
+    if (!resp.ok) return {status:resp.status};
+    const json=await resp.json();
+    if (json?.error) return {status:400};
+    return {status:resp.status, data:json?.invocationInfo && 'result' in json ? json.result : json};
+  } catch { return {status:0}; }
+}
