@@ -15,7 +15,12 @@ async function requestMusic(q) {
     if(q.format==='json') {
       headers['Content-Type']='application/json';
       init.body=JSON.stringify(q.body);
-    } else init.body=new URLSearchParams(q.body);
+    } else {
+      const data=new URLSearchParams();
+      for(const [key,value] of Object.entries(q.body))
+        for(const item of Array.isArray(value)?value:[value])data.append(key,item);
+      init.body=data;
+    }
   }
   try {
     const resp=await fetch('https://api.music.yandex.ru/'+q.path,init);

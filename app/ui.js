@@ -1,8 +1,8 @@
 'use strict';
 const $=key=>document.getElementById(key);
 let api,engine,plan,done,account=false,busy=false,page=0,initialized=false,warning='';
-const options=()=>({index:$('index').checked,files:$('files').checked,deep:$('deep').checked});
-const config=()=>({v:2,kind:$('src').value,...options()});
+const options=()=>({index:$('index').checked,files:$('files').checked,prefer:$('prefer').checked,deep:$('deep').checked});
+const config=()=>({v:3,kind:$('src').value,...options()});
 const initialNote=$('note').textContent;
 function info(txt,style='',p) {
   $('status').className='status '+style;
@@ -22,7 +22,7 @@ function refresh() {
   $('login').disabled=busy;
   $('signin').disabled=busy;
   $('src').disabled=!account||busy;
-  for(const field of ['index','files','deep']) $(field).disabled=busy||field==='files'&&!$('index').checked;
+  for(const field of ['index','files','prefer','deep']) $(field).disabled=busy||field==='files'&&!$('index').checked;
   $('scan').disabled=busy||!account;
   $('build').disabled=busy||!found;
   $('build').hidden=busy||!!done;
@@ -57,7 +57,7 @@ function renderRows() {
   const term=$('find').value.toLowerCase().trim(), filter=$('filter').value;
   const visible=r=>({
     all:true,used:r.choice!=='keep',hits:r.files.length||r.hits.length,
-    issues:r.state!=='checked'||r.failed,unmatched:r.state==='checked'&&!r.files.length&&!r.hits.length
+    suggested:r.suggested&&!r.manual,issues:r.state!=='checked'||r.failed,unmatched:r.state==='checked'&&!r.files.length&&!r.hits.length
   })[filter];
   const rows=plan.rows.filter(r=>visible(r)
     && (!term||[r.track.title,R.artist(r.track),r.old.id].join(' ').toLowerCase().includes(term)));
@@ -74,26 +74,47 @@ function renderRows() {
     const desc=el('small',[R.artist(t),t.version].filter(Boolean).join(' · '));
     desc.title=desc.textContent;
     left.append(title,desc);
-    const state={pending:'В очереди',checked:'Проверено',error:'Ошибка поиска',skipped:'Без поиска'}[r.state];
+    const state={pending:'В очереди',checked:'Проверено',partial:'Данные неполные',error:'Ошибка поиска',skipped:'Без поиска'}[r.state];
     const origin=r.provider?' · '+r.provider:r.file?' · '+(r.related?'Другое издание':'Точный ID')+' · файлов '+r.files.length:'';
     left.append(el('small',state+origin,r.state==='checked'?'ok':'why'));
-    const why=r.note || (r.hits.length>1&&!r.file?'Несколько изданий. Проверь выбор.':
+    const why=r.note || (r.manual?'':r.suggested?'Автоподбор по исполнителю, названию и длительности. Проверь звук.':
       r.file&&!options().files?'Есть файл в базе. Загрузка отключена.':
-      r.choice==='keep'&&(r.file||r.hits.length)?'Есть вариант для ручного выбора.':
-      r.state==='checked'&&!r.hits.length&&!r.file&&r.flagged?'Подходящей версии нет':'');
+      r.choice==='keep'&&r.hits.length>1?'Несколько близких изданий. Выбери подходящее.':
+      r.choice==='keep'&&(r.file||r.hits.length)?'Включи автовыбор или выбери версию.':
+      r.state==='checked'&&!r.hits.length&&!r.file?
+        (t.extraFailed?'Часть дополнительных источников не ответила.':
+         r.report?'Проверены и другие издания. Подходящей замены пока нет.':'Другая версия не найдена.'):'');
     if(why)left.append(el('small',why,'why'));
     const menu=el('select');menu.setAttribute('aria-label','Версия трека '+title.textContent);
     menu.add(opt('keep','Оставить как есть'));
     for(const h of r.hits)menu.add(opt('id:'+h.id,(R.isExplicit(h)?'E · ':'Без метки · ')+(h.albums?.[0]?.title||h.title)+' · '+h.id));
     if(r.file && options().files){
       menu.add(opt('file','Авто · '+(r.exact||r.files.length)+' ист.'));
-      for(const f of r.files)menu.add(opt('file:'+f.key,f.format.toUpperCase()+' · '+f.source+' · '+f.ref));
+      for(const f of r.files)menu.add(opt('file:'+f.key,(f.format==='auto'?'Аудио':f.format.toUpperCase())+' · '+f.source+' · '+f.ref));
     }
+    if(r.local)menu.add(opt('local','С ПК · '+r.local.local.name));
+    if(R.pos(r.old.id)&&t.durationMs&&t.title&&t.type!=='podcast-episode')menu.add(opt('pick','Выбрать файл с ПК…'));
     menu.value=r.choice;
     menu.title=menu.selectedOptions[0]?.text||'';
     menu.disabled=busy;
     menu.className=r.choice!=='keep'?'chosen':'';
     menu.onchange=()=>{
+      if(menu.value==='pick'){
+        menu.value=r.choice;
+        const input=document.createElement('input');
+        input.type='file';input.accept='.mp3,.flac,.aac,.m4a,.mp4,.ogg,.opus,.webm';
+        input.onchange=()=>{
+          const local=input.files[0];
+          if(!local||busy||!plan?.rows.includes(r))return;
+          if(local.size<256||local.size>MAX_AUDIO){info('Размер файла должен быть от 256 байт до 96 МиБ.','bad');return;}
+          r.local={key:'local/'+crypto.randomUUID(),ref:r.old.id,source:'С компьютера',local,format:'auto'};
+          r.choice='local';r.manual=true;r.note='Файл отправится в Яндекс при сборке.';
+          done=null;disableAuto();summary();
+          info('Для загрузки личного файла нажми «Собрать копию».');
+        };
+        input.click();return;
+      }
+      if(r.choice==='local')r.note='';
       r.choice=menu.value;r.manual=true;done=null;
       $('open').hidden=true;
       $('kicker').textContent='ПРОВЕРКА ВЕРСИЙ';
@@ -103,7 +124,7 @@ function renderRows() {
       menu.title=menu.selectedOptions[0]?.text||'';
       if($('auto').checked)disableAuto();
       info('Ручной выбор действует для этой сборки.');
-      if($('filter').value==='used')renderRows();
+      renderRows();
       refresh();
     };
     line.append(left,menu);container.append(line);
@@ -113,6 +134,12 @@ function counts(){
   const p=plan;
   const items=['Прочитано '+p.read];
   if(p.index.sources)items.push('Каталоги '+p.index.sources.length+' из '+Catalog.sources.length);
+  if(p.recovered)items.push('Данные восстановлены для '+p.recovered);
+  if(p.partial)items.push('Неполные данные '+p.partial);
+  if(p.elapsed!=null){
+    const sec=Math.floor(p.elapsed/1000);
+    items.push('Поиск '+(sec>=60?Math.floor(sec/60)+' мин ':'')+(sec%60)+' с');
+  }
   if(p.cached)items.push('Из кэша '+p.cached);
   if(p.pending)items.push('В очереди '+p.pending);
   if(p.skipped)items.push('Без поиска '+p.skipped);
@@ -136,14 +163,14 @@ function disableAuto(){
   if(account)engine.put('auto',null);
 }
 function changed(event) {
-  if(event?.target===$('files') && plan && !busy){
+  if((event?.target===$('files')||event?.target===$('prefer')) && plan && !busy){
     disableAuto();done=null;
     engine.put('last',config());
     for(const r of plan.rows){
       if(r.manual && !r.choice.startsWith('file'))continue;
       if(r.manual && options().files)continue;
       r.manual=false;
-      R.choose(r,options().files);
+      R.choose(r,options().files,options().prefer);
     }
     summary();showResult();return;
   }
@@ -193,7 +220,7 @@ async function save() {
   $('note').textContent='Порядок и количество треков сверены с Яндексом. Прослушай новые версии, чтобы проверить звук.';
   $('selected').textContent=result.changed;
   info((result.reused?'Копия уже актуальна. ':'Копия готова. ')+'Заменено '+result.changed+' из '+plan.rows.length+'.'+
-    (result.problems?' Файлов без замены — '+result.problems+'. Причины в списке.':''),result.problems?'bad':'good');
+    (result.problems?' Ошибок с файлами — '+result.problems+'. Причины в списке.':'')+(result.fallback?' Из Яндекса взято взамен — '+result.fallback+'.':''),result.problems?'bad':'good');
   if(result.problems)disableAuto();
 }
 async function build() {
@@ -225,6 +252,8 @@ async function connect(onLaunch=false) {
       $('index').checked=true;$('files').checked=false;$('deep').checked=false;
     }
     account=true;$('login').textContent=who+'  ·  Яндекс';$('signin').textContent='Проверить плейлист';
+    $('prefer').checked=last?.prefer!==false;
+    if(last?.v!==3)$('deep').checked=false;
     const auto=engine.get('auto');
     automatic=!!auto && JSON.stringify(auto)===JSON.stringify(config());
     $('auto').checked=automatic;
@@ -237,7 +266,7 @@ async function connect(onLaunch=false) {
   }finally{busy=false;initialized=true;refresh();}
   if(account&&check)await scan(automatic && onLaunch);
 }
-for (const k of ['src','index','files','deep']) $(k).onchange=changed;
+for (const k of ['src','index','files','prefer','deep']) $(k).onchange=changed;
 $('scan').onclick=()=>scan();
 $('fresh').onclick=()=>scan(false,true);
 $('stop').onclick=()=>{api.stopped=true;info('Останавливаю после текущей операции…');};

@@ -51,11 +51,64 @@ const Reprise = (() => {
     const version=extract(t.version);
     return {title,guests,version:norm(strip('T - '+version))};
   }
+  function normalize(input,extra={}){
+    const raw=input?.track||input||{},old=extra||{};
+    const t={...old,...raw};
+    const meta=raw.metaData||raw.metadata||{};
+    const linked=[raw.matchedTrack,raw.substituted].find(x=>x?.id && id(x.id)===id(raw.id))||{};
+    const pick=(...values)=>values.find(x=>typeof x==='string'&&x.trim())?.trim();
+    t.title=pick(raw.title,raw.name,raw.trackTitle,meta.title,linked.title,old.title);
+    if(!t.version&&old.version)t.version=old.version;
+    const seconds=Number(raw.durationSec||raw.durationSeconds);
+    const ms=Number(raw.durationMs||raw.duration_ms||raw.durationMillis||meta.durationMs||linked.durationMs||
+      (seconds?seconds*1000:0)||(raw.duration>10000?raw.duration:0)||old.durationMs);
+    t.durationMs=Number.isFinite(ms)&&ms>0?ms:0;
+    if(!t.albums?.length&&old.albums?.length)t.albums=old.albums;
+    let list=Array.isArray(raw.artists)?raw.artists:[];
+    if(!list.length&&raw.artist)list=[raw.artist];
+    if(!list.length&&Array.isArray(linked.artists))list=linked.artists;
+    if(!list.length&&(meta.artist||raw.ugcArtistName))list=[meta.artist||raw.ugcArtistName];
+    if(!list.length)list=old.artists||[];
+    t.artists=list.filter(Boolean).map((a,i)=>{
+      const name=typeof a==='string'?a:pick(a.name,a.title,a.artist?.name);
+      const id=a.id||a.artistId||a.artist?.id||(i===0?raw.artistId:null);
+      const prior=old.artists?.find(b=>id?String(b.id)===String(id):name&&norm(b.name)===norm(name));
+      return {name:name||prior?.name,id:id||prior?.id};
+    });
+    if(t.artists.length&&t.artists.every(a=>!a.name)&&old.artists?.some(a=>a.name)&&
+      !t.artists.some(a=>a.id))t.artists=old.artists;
+    return t;
+  }
+  const missing=t=>[!t.title&&'название',!artist(t)&&'исполнитель',!t.durationMs&&'длительность'].filter(Boolean);
+  // These reports name a recording, never a replacement. Every candidate is checked again.
+  const compactName=x=>norm(x).replace(/ /g,'');
+  function report(t){
+    const a=(t.artists||[]).map(v=>compactName(v.name)),title=norm(credits(t).title);
+    if(a.includes('tfest')&&['хайп','hype','khaip','khayp'].includes(title))
+      return {names:['Хайп','Hype','Khayp','Khaip'],album:'Молодость 97',artist:'T-Fest'};
+    if(a.includes('bumblebeezy')&&['cook this shit up','cook this sh t up','cook this s t up'].includes(title))
+      return {names:['Cook This Shit Up','Cook This Sh*t Up'],album:'Васаби 2',artist:'Bumble Beezy'};
+    if(a.includes('tfest')&&title==='manager')return {names:['Manager'],album:'Выйди и зайди нормально',artist:'T-Fest'};
+    if(a.includes('lildrughill')&&title==='тайная комната')return {names:['Тайная комната'],artist:'LILDRUGHILL'};
+    if(a.includes('yanix')&&['трэп хата','хата'].includes(title))return {names:['Трэп хата','Хата'],artist:'Yanix'};
+    return null;
+  }
+  function equalTitle(t,h,a,b){
+    if(norm(a.title)===norm(b.title))return true;
+    const known=report(t);
+    return !!known && known.names.some(n=>norm(n)===norm(b.title));
+  }
+  function rank(t,h) {
+    const marked=isExplicit(h),strong=explicitLabel.test([h.title,h.version].join(' '));
+    const sameAlbum=norm(t.albums?.[0]?.title)===norm(h.albums?.[0]?.title) && !!t.albums?.[0]?.title;
+    return (strong?100:0)+(marked?40:0)+(sameAlbum?5:0)+(Number(h.id)<Number(t.id)?1:0)
+      -Math.abs(t.durationMs-h.durationMs)/1000;
+  }
   function sameSong(t,h) {
     if(!t?.title || !h?.title || !Number.isFinite(+t.durationMs) || !(+t.durationMs>0) ||
        !Number.isFinite(+h.durationMs) || !(+h.durationMs>0) || Math.abs(t.durationMs-h.durationMs)>3000)return false;
     const a=credits(t),b=credits(h);
-    if(!norm(a.title)||norm(a.title)!==norm(b.title)||a.version!==b.version)return false;
+    if(!norm(a.title)||!equalTitle(t,h,a,b)||a.version!==b.version)return false;
     const ids=x=>Array.isArray(x.artists)?x.artists.map(a=>String(a?.id)).sort():[];
     const left=ids(t),right=ids(h);
     if(!left.length||!right.length||!left.every(pos)||!right.every(pos))return false;
@@ -70,7 +123,8 @@ const Reprise = (() => {
     return equal || left.every(i=>right.includes(i)) || right.every(i=>left.includes(i));
   }
   function alternative(t, hit) {
-    return pos(hit?.id) && id(t.id)!==id(hit.id) && hit.available!==false &&
+    return pos(hit?.id) && id(t.id)!==id(hit.id) &&
+      id(t.realId||t.id)!==id(hit.realId||hit.id) && hit.available!==false &&
       hit.availableForListening!==false && hit.type!=='podcast-episode' &&
       !isClean(hit) && sameSong(t,hit);
   }
@@ -89,16 +143,30 @@ const Reprise = (() => {
     return file.ref===row.old.id
       ? Math.min(12000,Math.max(5000,Math.round(ms*0.04))) : 5000;
   }
+  function fits(row,file,duration) {
+    const expected=Number(row.track.durationMs||file.ms);
+    if(!(duration>0 && expected>0))return false;
+    if(Math.abs(duration-expected)<=tolerance(row,file))return true;
+    // This catalog entry had two different edits of the same recording.
+    // Only trust the known source durations for the exact title, artist and ID.
+    return row.old.id==='111857721' && file.ref===row.old.id &&
+      norm(row.track.title)==='скажи мне кто ты' && row.track.artists?.some(a=>String(a.id)==='8548866') &&
+      Math.abs(expected-132160)<2000 &&
+      (file.source==='FkCensorData' && Math.abs(duration-118378)<1500 ||
+       file.source==='YMC' && Math.abs(duration-114059)<1500);
+  }
   function row(item,index) {
-    const old=ref(item), track={...(item.track || item),id:old.id};
+    const old=ref(item), track={...normalize(item),id:old.id};
     const direct=track.type==='podcast-episode'?[]:Sources.entries(index,old.id);
-    const files=direct.filter(f=>!f.ms||!track.durationMs||Math.abs(f.ms-track.durationMs)<=tolerance({old,track},f));
+    const files=direct.filter(f=>!f.ms||!track.durationMs||fits({old,track},f,f.ms));
     return {track,old,files,exact:files.length,file:files[0]||null,flagged:!!direct.length||isClean(track),
       hits:[],choice:'keep',note:direct.length&&!files.length?'Другая длительность в базе':'',failed:false,
       state:'pending',manual:false};
   }
-  function decide(r,hits,index,allowFiles,deep=false) {
-    r.hits=candidates(r.track,hits,index,deep);
+  function decide(r,hits,index,allowFiles,deep=false,prefer=false) {
+    r.report=report(r.track);
+    r.prefer=prefer;
+    r.hits=candidates(r.track,hits,index,deep||prefer||!!r.report);
     const found=r.files.slice(0,r.exact);
     const add=f=>{
       if(!found.some(v=>v.key===f.key) && (!f.ms||Math.abs(f.ms-r.track.durationMs)<=5000))found.push(f);
@@ -113,7 +181,8 @@ const Reprise = (() => {
     r.related=!!r.file&&!r.exact;
     return choose(r,allowFiles);
   }
-  function choose(r,allowFiles){
+  function choose(r,allowFiles,prefer=r.prefer){
+    r.prefer=prefer;
     const marked=r.hits.filter(isExplicit);
     const reliable=r.flagged || !isExplicit(r.track) ||
       (marked.length===1 && explicitLabel.test([marked[0].title,marked[0].version].join(' ')) &&
@@ -121,9 +190,21 @@ const Reprise = (() => {
     const autoFile=allowFiles&&r.file&&(r.exact||isClean(r.track)&&new Set(r.files.map(f=>f.ref)).size===1);
     // Two E marks alone cannot identify which recording was muted.
     r.choice=autoFile?'file':reliable && marked.length===1?'id:'+marked[0].id:'keep';
+    r.suggested=false;
+    if(prefer && r.choice==='keep'){
+      const sameFileGroup=r.files.length && new Set(r.files.map(f=>f.ref)).size===1;
+      const best=[...r.hits].sort((a,b)=>rank(r.track,b)-rank(r.track,a));
+      if(allowFiles&&sameFileGroup)r.choice='file';
+      else if(best.length && (r.report || best.length===1 ||
+        rank(r.track,best[0])-rank(r.track,best[1])>=4)){
+        r.choice='id:'+best[0].id;
+      }
+      r.suggested=r.choice!=='keep';
+    }
     return r;
   }
   function selected(r) {
+    if(r.choice==='local'&&r.local)return {file:r.local};
     if (r.choice==='file' && r.file) return {file:r.file};
     if (r.choice.startsWith('file:')) {
       const file=r.files.find(f=>'file:'+f.key===r.choice);
@@ -160,6 +241,6 @@ const Reprise = (() => {
     }
     return cur;
   }
-  return {pos,id,validId,ref,refs,same,parseIndex,isClean,isExplicit,artist,strip,credits,tolerance,sameSong,match,candidates,row,decide,choose,selected,assertOutput,append};
+  return {pos,id,validId,ref,refs,same,parseIndex,isClean,isExplicit,artist,strip,credits,normalize,missing,report,rank,tolerance,fits,sameSong,match,candidates,row,decide,choose,selected,assertOutput,append};
 })();
 if (typeof module!=='undefined') module.exports=Reprise;

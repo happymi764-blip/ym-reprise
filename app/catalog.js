@@ -23,7 +23,7 @@ const Catalog=(()=>{
       const v= /^(?:[0-9]{1,18}|[a-f0-9]{16})$/i.test(String(version))?String(version):'';
       const ms=Number(duration||meta?.durationMs);
       const file={source:spec.label,ref:key,ms:ms>0&&ms<3600000?ms:0,
-        format:ext==='.flac'?'flac':'mp3',key:(tag||spec.label)+'/'+key+ext+'@'+v,
+        format:ext?ext.slice(1):'auto',key:(tag||spec.label)+'/'+key+ext+'@'+v,
         url:raw+repo+'/refs/heads/main/tracks/'+key+ext+(v?'?v='+v:'')};
       const info=typeof meta?.title==='string' && Array.isArray(meta.artists) && meta.artists.every(a=>a && a.id)
         ?{title:meta.title,version:meta.version,artists:meta.artists,durationMs:file.ms}:null;

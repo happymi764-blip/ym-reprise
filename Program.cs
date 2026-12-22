@@ -13,7 +13,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
-[assembly: System.Reflection.AssemblyVersion("0.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.3.0.0")]
 [assembly: System.Reflection.AssemblyTitle("Reprise")]
 
 internal static class Program {
@@ -133,8 +133,8 @@ internal sealed class RepriseWindow : Form {
         } catch { /* Non-Reprise page messages are ignored. */ }
     }
     static bool ValidRequest(string path,string verb) {
-        if(verb=="GET")return Regex.IsMatch(path,@"\A(?:account/status|users/\d+/likes/tracks|users/\d+/playlists/(?:list|\d+\?richTracks=(?:true|false)&_t=\d+)|tracks\?track-ids=[0-9a-fA-F,\-]+|search\?text=[a-zA-Z0-9_.%*+\-]*&type=track&page=[01]&nocorrect=true)\z");
-        return verb=="POST" && Regex.IsMatch(path,@"\A(?:users/\d+/playlists/(?:create|\d{4,}/change-relative)|loader/upload-url\?uid=\d+&playlist-id=\d+%3A\d{4,}&path=[a-zA-Z0-9_.%*+\-]+|ugc/tracks/[a-fA-F0-9\-]{36}/change)\z");
+        if(verb=="GET")return Regex.IsMatch(path,@"\A(?:account/status|artists/\d+/tracks\?page=[0-7]&page-size=100|tracks/\d+/full-info|albums/\d+/with-tracks|users/\d+/likes/tracks|users/\d+/playlists/(?:list|\d+\?richTracks=(?:true|false)&_t=\d+)|tracks\?track-ids=[0-9a-fA-F,\-]+|search\?text=[a-zA-Z0-9_.%*+\-]*&type=(?:track|album)&page=[01]&nocorrect=true)\z");
+        return verb=="POST" && Regex.IsMatch(path,@"\A(?:tracks|users/\d+/playlists/(?:create|\d{4,}/change-relative)|loader/upload-url\?uid=\d+&playlist-id=\d+%3A\d{4,}&path=[a-zA-Z0-9_.%*+\-]+|ugc/tracks/[a-fA-F0-9\-]{36}/change)\z");
     }
     async void ReceiveUi(object sender,CoreWebView2WebMessageReceivedEventArgs e) {
         if(e.Source!=Local || ui.CoreWebView2.Source!=Local)return;

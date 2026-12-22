@@ -101,6 +101,25 @@ const fs=require('fs'),assert=require('assert/strict');
       return [await test('flac',2000),await test('mp3',2000),await test('flac',30000)];
     },flac);
     assert.deepEqual(checks,[true,false,false]);
+    for(const variant of ['flat','fragmented']){
+      const filename=path.join(tmp,variant+'.m4a');
+      const args=variant==='fragmented'?['-movflags','dash+default_base_moof','-frag_duration','500000']:['-movflags','faststart'];
+      cp.execFileSync('ffmpeg',['-loglevel','error','-f','lavfi','-i','sine=frequency=400:duration=2','-ac','2','-c:a','aac',...args,filename]);
+      const decoded=await page.evaluate(async raw=>{
+        const blob=new Blob([Uint8Array.from(atob(raw),v=>v.charCodeAt(0))]);
+        const r={old:{id:'1'},track:{artist:'Singer',title:'Song',durationMs:2000},file:{ref:'1',format:'auto'}};
+        const verified=await checkAudio(blob,r);
+        const audio=await new OfflineAudioContext(2,1,44100).decodeAudioData(await verified.arrayBuffer());
+        let name;
+        const transport=new MusicApi(async(op,m)=>{
+          if(op==='music')return {status:200,data:{'ugc-track-id':'44444444-1111-2222-3333-444444444444','post-target':'https://music-loader.music.yandex.ru/upload-target/demo'}};
+          if(op==='upload')name=m.name;
+        });
+        transport.uid='44';await transport.upload('1001',r,verified);
+        return [verified.type,Math.round(audio.duration),audio.numberOfChannels,name,Math.max(...audio.getChannelData(0).slice(800,3800))>0.01];
+      },fs.readFileSync(filename).toString('base64'));
+      assert.deepEqual(decoded,['audio/flac',2,2,'Singer - Song.flac',true]);
+    }
     logged=true;
     await page.evaluate(()=>window.reply({event:'return'}));
     await page.waitForFunction(()=>!document.querySelector('#build').disabled);
@@ -151,6 +170,12 @@ const fs=require('fs'),assert=require('assert/strict');
       return chunks;
     });
     assert.deepEqual(summary,[[0,1048576],[1048576,1048576],[2097152,100],['A - B.flac',2097252]]);
+    await page.selectOption('#filter','all');
+    const picker=page.waitForEvent('filechooser');
+    await page.locator('.row select').last().selectOption('pick');
+    await (await picker).setFiles(path.join(tmp,'tone.mp3'));
+    await page.waitForFunction(()=>document.querySelector('.row:last-child select')?.value==='local');
+    assert.equal(await page.isChecked('#auto'),false);
     assert.deepEqual(errs,[]);
     console.log('UI passed. Requests:',calls.length,'playlist ids:',Object.keys(playlists));
   }finally{await browser.close();fs.rmSync(tmp,{recursive:true,force:true});}

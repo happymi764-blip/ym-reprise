@@ -184,9 +184,13 @@ test('Resume at the failed request after 206 successful checks without repeating
   let count=0;
   api.search=async()=>{if(++count===207)throw Object.assign(Error(),{status:429});return [];};
   const first=await engine.analyze(3,new Map(),opts);
-  assert.deepEqual([first.incomplete,first.checked,first.failures,first.pending],[true,206,1,785]);
+  assert.equal(first.incomplete,true);assert.equal(first.failures,1);
+  // Up to two requests may already have been dispatched when the third fails.
+  assert(first.checked>=206&&first.checked<=208);
+  assert.equal(first.pending+first.checked,991);
+  assert.equal(first.rows[206].state,'error');
   const next=await engine.analyze(3,new Map(),opts);
-  assert.deepEqual([next.incomplete,next.checked,next.cached,count],[false,992,206,993]);
+  assert.deepEqual([next.incomplete,next.checked,next.cached,count],[false,992,first.checked,993]);
 });
 test('Separate isolated errors, user uploads, podcasts, and records with no metadata',async()=>{
   const {engine,api}=setup([regular,{...regular,id:fileId},{...source,type:'podcast-episode'},source,{id:77}]);
@@ -285,4 +289,97 @@ test('Unlabelled editions are optional manual choices in extended mode only',()=
   assert.equal(R.decide(clean,[plain,alt],index,false,true).choice,'id:2');
   assert.equal(clean.hits[0].id,2);
   clean.choice='id:76';assert.equal(R.selected(clean).id,'76');
+});
+
+test('Auto preference handles one E-to-E or unmarked alternative and can be disabled',()=>{
+  const song={...regular,id:8100,title:'Cook This Shit Up',artists:[{name:'Bumble Beezy',id:4616066}],contentWarning:'explicit'};
+  const row=R.row(song,new Map()),other={...song,id:44};
+  R.decide(row,[other],new Map(),false,false,true);
+  assert.equal(row.choice,'id:44');assert(row.suggested);
+  assert.equal(R.choose(row,false,false).choice,'keep');
+  assert.equal(R.decide(row,[{...other,contentWarning:null}],new Map(),false,false,true).choice,'id:44');
+  for(const patch of [{realId:8100},{title:'Cook This Shit Up (Live)'},{artists:[{id:1111,name:'Bumble Beezy'}]},
+      {version:'Radio edit'},{contentWarning:'clean'},{durationMs:80000}]){
+    assert.equal(R.decide(row,[{...other,...patch}],new Map(),false,false,true).choice,'keep');
+  }
+  const otherSong=R.row({...song,title:'Другой трек'},new Map());
+  R.decide(otherSong,[{...otherSong.track,id:32},{...otherSong.track,id:33}],new Map(),false,false,true);
+  assert.equal(otherSong.choice,'keep');
+});
+test('Two pages of incomplete metadata recover through POST, album and full-info, never by position',async()=>{
+  const rows=Array.from({length:100},(_,i)=>({id:i+10,albumId:123}));
+  const api=new MusicApi(undefined,async()=>{});api.uid='8';
+  const enriched=r=>({...regular,id:r.id,title:'Песня '+r.id});
+  const paths=[];
+  api.call=async(path,method,body)=>{
+    paths.push(path);
+    if(path.startsWith('users/'))return {kind:3,trackCount:100,tracks:rows};
+    if(path.startsWith('tracks?'))return [];
+    if(path==='tracks'){
+      assert.equal(method,'POST');
+      return body['track-ids'].filter(id=>Number(id)<90).map(id=>enriched({id})).reverse();
+    }
+    if(path==='albums/123/with-tracks')return {id:123,volumes:[rows.slice(80,99).map(enriched)]};
+    if(path==='tracks/109/full-info')return {track:enriched({id:109})};
+    throw Error('Unexpected '+path);
+  };
+  const p=await api.source(3);
+  assert.equal(p.recovered,100);
+  assert.equal(paths.filter(p=>p==='tracks').length,2);
+  assert.equal(paths.filter(p=>p.startsWith('albums/')).length,1);
+  assert.deepEqual(p.tracks.map(q=>q.track.title),rows.map(q=>'Песня '+q.id));
+});
+test('Find alternate editions of a reported song through an album and title aliases',async()=>{
+  const api=new MusicApi(undefined,async()=>{}),artist={id:4841426,name:'T-Fest'};
+  const song={id:'1234',title:'Хайп',artists:[artist],durationMs:206000,explicit:true};
+  const calls=[];
+  api.call=async path=>{
+    calls.push(path);
+    if(path.includes('type=album'))return {albums:{results:[{id:95,title:"Молодость 97'",artists:[artist]}]}};
+    if(path.startsWith('search?'))return {tracks:{results:[song]}};
+    if(path==='tracks/1234/full-info')return {track:song,alsoInAlbums:[]};
+    if(path==='albums/95/with-tracks')return {id:95,volumes:[[{...song,id:2234,title:'Hype'}]]};
+    throw Error('Unexpected '+path);
+  };
+  const hits=await api.search(song);
+  assert(calls.some(p=>p.includes('Hype')));
+  const row=R.decide(R.row(song,new Map()),hits,new Map(),false,false,true);
+  assert.equal(row.choice,'id:2234');
+  assert.equal(R.decide(row,[song],new Map(),false,false,true).choice,'keep');
+  assert.equal(R.sameSong({...song,artists:[{name:'Другой',id:777}]},{...song,title:'Hype',artists:[{name:'Другой',id:777}]}),false);
+});
+test('Restore by exact ID from search, preserve incomplete and missing rows honestly',async()=>{
+  const t={...regular,id:377,title:'Заголовок',durationMs:0};
+  const api=new MusicApi(async()=>({status:200,data:{tracks:{results:[{...t,durationMs:144000}]}}}),async()=>{});
+  api.uid='18';api.source=async()=>({tracks:[t,{...t,id:378},{id:379}]});
+  const engine=new Engine(api,{getItem:()=>null,setItem:()=>{}});
+  const p=await engine.analyze(3,new Map(),opts);
+  assert.deepEqual([p.recovered,p.checked,p.partial,p.skipped,p.pending],[1,1,1,1,0]);
+  assert.match(p.rows[1].note,/длительность/);assert.match(p.rows[2].note,/название/);
+});
+test('Queue de-duplicates repeated tracks and permits up to three concurrent reads',async()=>{
+  const songs=fullList().slice(0,30);const {engine,api}=setup([...songs,...songs]);
+  let busy=0,peak=0,n=0;
+  api.search=async()=>{n++;peak=Math.max(peak,++busy);await new Promise(setImmediate);busy--;return [];};
+  const p=await engine.analyze(3,index,opts);
+  assert.deepEqual([p.checked,n,peak],[60,30,3]);
+});
+test('Exact IDs can use known timings but different songs cannot use the exception',()=>{
+  const base={old:{id:'111857721'},track:{title:'Скажи мне кто ты',artists:[{id:8548866}],durationMs:132160}};
+  const file={source:'YMC',ref:base.old.id};
+  assert(R.fits(base,file,114059));assert(R.fits(base,{...file,source:'FkCensorData'},118378));
+  assert(!R.fits(base,file,111000));assert(!R.fits(base,{...file,ref:'3'},114059));
+  assert(!R.fits({...base,track:{...base.track,title:'Другая'}},file,114059));
+});
+test('MP4 parser rejects invalid data and video disguised as audio',()=>{
+  const codec=require('../app/audio');
+  assert.throws(()=>codec.mp4Rate(new Uint8Array(257)));
+  assert.equal(codec.type(new Uint8Array([0,0,0,20,102,116,121,112])),'mp4');
+  assert.equal(codec.type(new Uint8Array([60,104,116,109,108,62])),'');
+  assert.equal(codec.type(new Uint8Array([255,241])),'aac');
+  const box=(name,raw)=>{const h=Buffer.alloc(8);h.writeUInt32BE(raw.length+8);h.write(name,4);return Buffer.concat([h,raw]);};
+  const stream=Buffer.alloc(28);stream.writeUInt16BE(44100,24);
+  const good=box('moov',box('mp4a',stream));
+  assert.equal(codec.mp4Rate(good),44100);
+  assert.throws(()=>codec.mp4Rate(Buffer.concat([good,box('hdlr',Buffer.from('00000000vide'))])));
 });
